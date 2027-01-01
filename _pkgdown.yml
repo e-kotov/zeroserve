@@ -46,3 +46,5 @@ reference:
     contents:
       - zs_stop_server
       - zs_clear_registry
+      - zs_server_status
+      - zs_server_logs
