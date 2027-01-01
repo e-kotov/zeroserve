@@ -345,17 +345,14 @@ test_that("unusable records give a 404, failures a 500 without details", {
   expect_false(grepl(token, app$log(), fixed = TRUE))
 })
 
-test_that("shared memory that R has freed gives a 404, logged once", {
+test_that("shared memory that is gone gives a 404, logged once", {
   app <- new_app()
-  shared <- mori::share(as.raw(rep(1, 1024)))
-  name <- mori::shared_name(shared)
+  # From an R process that has ended. Memory that this process has mapped
+  # itself can stay available for a while: mori 0.3.0 keeps recent mappings.
+  name <- callr::r(function() mori::shared_name(mori::share(as.raw(1:100))))
   app$register("/x", list(
     type = "mori", layer_id = "x", shm_name = name, token = token
   ))
-  expect_equal(app$data("/x")$status, 200L)
-  rm(shared)
-  invisible(gc())
-  invisible(gc())
   for (i in 1:3) expect_identical(app$data("/x"), not_found)
   expect_equal(log_count(app, "Shared memory gone"), 1)
   expect_match(app$log(), name, fixed = TRUE)
