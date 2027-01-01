@@ -1,4 +1,5 @@
 #' @importFrom rlang %||%
+#' @importFrom utils tail
 NULL
 
 #' Start the background server for zeroserve
@@ -23,7 +24,7 @@ start_server <- function() {
     )
   }
 
-  ipc_token <- rlang::hash(runif(1)) # Shared secret for control plane
+  ipc_token <- rlang::hash(stats::runif(1)) # Shared secret for control plane
   max_chunk <- getOption("zeroserve.max_chunk", 104857600L) # Default 100MB
 
   log_file <- tempfile("zeroserve_server_", fileext = ".log")
