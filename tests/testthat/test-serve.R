@@ -672,7 +672,8 @@ test_that("open-ended range requests work", {
   skip_if_not_installed("curl")
 
   temp_f <- tempfile(fileext = ".txt")
-  writeLines("0123456789", temp_f)
+  # Exact bytes: writeLines() would add "\r\n" on Windows
+  writeBin(charToRaw("0123456789"), temp_f)
 
   url <- zs_serve_file(temp_f, layer_id = "test_open_range")
 
@@ -681,14 +682,8 @@ test_that("open-ended range requests work", {
   res <- curl::curl_fetch_memory(url, handle = h)
 
   expect_equal(res$status_code, 206)
-  expect_equal(rawToChar(res$content), "56789\n") # writeLines adds a newline
+  expect_equal(rawToChar(res$content), "56789")
 })
-
-# Final cleanup for covr stability
-# We stop the server and clear all buffers to ensure no ALTREP/background
-# processes are alive when covr attempts to finalize the trace.
-zs_stop_server()
-zs_clear_registry()
 
 test_that("zs_serve_parquet reprojects to longitude/latitude order", {
   skip_if_not_installed("duckdb")
@@ -719,3 +714,9 @@ test_that("zs_serve_parquet reprojects to longitude/latitude order", {
   expect_equal(xy$x, 10, tolerance = 1e-6)
   expect_equal(xy$y, 45, tolerance = 1e-6)
 })
+
+# Final cleanup for covr stability
+# We stop the server and clear all buffers to ensure no ALTREP/background
+# processes are alive when covr attempts to finalize the trace.
+zs_stop_server()
+zs_clear_registry()
