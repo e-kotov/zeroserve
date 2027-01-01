@@ -25,12 +25,13 @@ Imports:
     rlang,
     callr,
     curl,
-    jsonlite
+    jsonlite,
+    utils
 Suggests:
     arrow,
     sf,
     duckdb,
-    duckspatial (>= 1.2.1),
+    duckspatial (>= 1.4.0),
     geoarrow,
     dbplyr,
     dplyr,
@@ -42,5 +43,3 @@ Suggests:
     testthat (>= 3.0.0)
 VignetteBuilder: quarto
 Config/testthat/edition: 3
-Remotes:
-    Cidree/duckspatial@8642c47

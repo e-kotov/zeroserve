@@ -316,8 +316,10 @@ zs_serve_parquet <- function(
         } else {
           sprintf("'%s'", srid)
         }
+        # `true` keeps longitude/latitude order, which DuckDB 2.0 requires
+        # to be stated explicitly and which browsers expect.
         sql <- sprintf(
-          "SELECT * EXCLUDE (%s), ST_Transform(ST_SetCRS(%s, %s), 'EPSG:4326') AS geometry FROM (%s)",
+          "SELECT * EXCLUDE (%s), ST_Transform(ST_SetCRS(%s, %s), 'EPSG:4326', true) AS geometry FROM (%s)",
           geom_col,
           geom_col,
           srid_str,

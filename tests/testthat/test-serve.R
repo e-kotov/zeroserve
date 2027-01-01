@@ -693,7 +693,8 @@ test_that("open-ended range requests work", {
   skip_if_not_installed("curl")
 
   temp_f <- tempfile(fileext = ".txt")
-  writeLines("0123456789", temp_f)
+  # Exact bytes: writeLines() would add "\r\n" on Windows
+  writeBin(charToRaw("0123456789"), temp_f)
 
   url <- zs_serve_file(temp_f, layer_id = "test_open_range")
 
@@ -702,7 +703,37 @@ test_that("open-ended range requests work", {
   res <- curl::curl_fetch_memory(url, handle = h)
 
   expect_equal(res$status_code, 206)
-  expect_equal(rawToChar(res$content), "56789\n") # writeLines adds a newline
+  expect_equal(rawToChar(res$content), "56789")
+})
+
+test_that("zs_serve_parquet reprojects to longitude/latitude order", {
+  skip_if_not_installed("duckdb")
+  skip_if_not_installed("sf")
+
+  con <- DBI::dbConnect(duckdb::duckdb(), ":memory:")
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
+  DBI::dbExecute(con, "INSTALL spatial; LOAD spatial;")
+  # Longitude 10, latitude 45 in Web Mercator
+  DBI::dbExecute(
+    con,
+    "CREATE TABLE test_xy AS SELECT ST_Point(1113194.9, 5621521.5) AS geometry"
+  )
+
+  url <- zs_serve_parquet(
+    con,
+    "test_xy",
+    engine = "duckdb",
+    layer_id = "test_xy",
+    crs = 3857
+  )
+  out <- tempfile(fileext = ".parquet")
+  curl::curl_download(url, out, quiet = TRUE)
+  xy <- DBI::dbGetQuery(
+    con,
+    sprintf("SELECT ST_X(geometry) AS x, ST_Y(geometry) AS y FROM '%s'", out)
+  )
+  expect_equal(xy$x, 10, tolerance = 1e-6)
+  expect_equal(xy$y, 45, tolerance = 1e-6)
 })
 
 # Final cleanup for covr stability
