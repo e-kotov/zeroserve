@@ -9,10 +9,13 @@ zs_serve_file(file_path, layer_id = "stream")
 \arguments{
 \item{file_path}{Path to the file on disk.}
 
-\item{layer_id}{A unique identifier for this data stream.}
+\item{layer_id}{A unique identifier for this data stream. Serving the same
+\code{layer_id} again revokes its earlier URL.}
 }
 \value{
-A URL string pointing to the localhost background server.
+The URL to give to the browser, as one string. It contains a secret
+token, so treat it like a password. See \code{?"zeroserve-options"} for R sessions
+on another computer.
 }
 \description{
 Serve an existing file via HTTP with Range request support

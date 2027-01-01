@@ -19,12 +19,15 @@ zs_serve_parquet(
 
 \item{engine}{The engine to use for writing Parquet: "duckdb" or "arrow".}
 
-\item{layer_id}{A unique identifier for this data stream.}
+\item{layer_id}{A unique identifier for this data stream. Serving the same
+\code{layer_id} again revokes its earlier URL.}
 
 \item{crs}{Optional Coordinate Reference System.}
 }
 \value{
-A URL string pointing to the localhost background server.
+The URL to give to the browser, as one string. It contains a secret
+token, so treat it like a password. See \code{?"zeroserve-options"} for R sessions
+on another computer.
 }
 \description{
 Serve data via Out-Of-Core Parquet export

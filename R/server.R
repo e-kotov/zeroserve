@@ -61,9 +61,33 @@ NULL
     )
   }
 
-  # Deliberately avoids runif() so that serving data never perturbs the
-  # caller's RNG stream.
+  # Deliberately avoids runif(): a token must not depend on the R seed.
   paste(as.character(bytes), collapse = "")
+}
+
+#' Read and check the `zeroserve.base_url` option
+#' @return The URL without a trailing slash, or `NULL` if the option is unset.
+#' @noRd
+.zs_base_url <- function() {
+  base_url <- getOption("zeroserve.base_url")
+  if (is.null(base_url) || identical(is.na(base_url), TRUE)) {
+    return(NULL)
+  }
+  if (is.character(base_url) && length(base_url) == 1L) {
+    base_url <- trimws(base_url)
+    if (!nzchar(base_url)) {
+      return(NULL)
+    }
+    if (grepl("^https?://[^/?#[:space:]]+[^?#[:space:]]*$", base_url)) {
+      return(sub("/+$", "", base_url))
+    }
+  }
+  stop(
+    "The option `zeroserve.base_url` must be one http:// or https:// address ",
+    "without a query (?) or fragment (#), for example ",
+    "\"https://example.org/zeroserve\".",
+    call. = FALSE
+  )
 }
 
 #' Build the browser-facing URL for a registered resource
@@ -79,12 +103,9 @@ NULL
 #' @return A length-1 character vector with the full URL.
 #' @noRd
 .zs_public_url <- function(port, token, path) {
-  base_url <- getOption("zeroserve.base_url")
-  if (is.character(base_url) && length(base_url) == 1L && !is.na(base_url)) {
-    base_url <- trimws(base_url)
-    if (nzchar(base_url)) {
-      return(paste0(sub("/+$", "", base_url), "/", token, path))
-    }
+  base_url <- .zs_base_url()
+  if (!is.null(base_url)) {
+    return(paste0(base_url, "/", token, path))
   }
 
   local_url <- sprintf("http://127.0.0.1:%s/%s%s", port, token, path)
@@ -103,13 +124,425 @@ NULL
       is.character(translated) &&
         length(translated) == 1L &&
         !is.na(translated) &&
-        grepl("^https?://", translated)
+        grepl("^https?://", translated) &&
+        !identical(translated, local_url)
     ) {
       return(translated)
+    }
+
+    # Fine in RStudio Desktop, but not when the browser is elsewhere
+    mode <- tryCatch(rstudioapi::versionInfo()$mode, error = function(e) NULL)
+    if (identical(mode, "server")) {
+      warning(
+        "RStudio Server did not translate the URL, so a browser on another ",
+        "computer cannot open it. Set the option `zeroserve.base_url`, see ",
+        "?`zeroserve-options`.",
+        call. = FALSE
+      )
     }
   }
 
   local_url
+}
+
+#' Build the request handler of the background server
+#'
+#' The background process runs exactly this function, and the tests call the
+#' handler directly. It is sent to that process without its namespace, so it
+#' must not use other internal functions of this package.
+#'
+#' @param ipc_token Secret for the control plane.
+#' @param log_file Path of the log file.
+#' @param max_chunk Largest number of bytes read into memory for one request.
+#' @return An `httpuv` app: a list with the function `call(req)`.
+#' @noRd
+.zs_make_app <- function(ipc_token, log_file, max_chunk) {
+  # Shared state for the registry
+  registry <- new.env(parent = emptyenv())
+
+  # Every data-plane rejection is this exact response: status 404, no
+  # headers at all, body "Not Found". A probe without a token therefore
+  # cannot tell which resources exist, and cannot read the rejection
+  # cross-origin either.
+  not_found <- list(
+    status = 404L,
+    headers = list(),
+    body = "Not Found"
+  )
+
+  # Backing files that have gone missing, so that the log line below
+  # is written once per file rather than once per request: a saved
+  # widget retrying a fetch would otherwise grow the log without
+  # bound on the single-threaded event loop.
+  missing_logged <- new.env(parent = emptyenv())
+
+  # Resolve a data-plane path to its resource, or NULL.
+  #
+  # Served URLs are "/<32 hex>/<registered path>", where the first
+  # segment is that resource's own capability token. A malformed
+  # segment, an unknown path and a token belonging to a different
+  # resource are all indistinguishable from each other: they return
+  # NULL, never an error and never a different status, so the endpoint
+  # is not an oracle for token or resource existence.
+  resolve_resource <- function(path) {
+    # Sliced on raw bytes because httpuv does not decode PATH_INFO, so
+    # an invalid UTF-8 path would make substr() throw and turn the
+    # uniform 404 into a 500. The hex segment is validated by byte
+    # code for the same reason: a regexp on an invalid multibyte
+    # string signals an error.
+    bytes <- charToRaw(path)
+
+    # "/" + 32 hex + "/", where that last "/" already begins the
+    # registered path: a path of exactly "/" is 34 bytes and must stay
+    # reachable, so the guard is 34 and not 35.
+    if (length(bytes) < 34L) {
+      return(NULL)
+    }
+    codes <- as.integer(bytes)
+    if (codes[1L] != 47L || codes[34L] != 47L) {
+      return(NULL)
+    }
+    hex <- codes[2:33]
+    if (
+      !all((hex >= 48L & hex <= 57L) | (hex >= 97L & hex <= 102L))
+    ) {
+      return(NULL)
+    }
+
+    candidate <- rawToChar(bytes[2:33])
+    # Keeps the leading "/" of the registered path.
+    data_path <- rawToChar(bytes[-seq_len(33L)])
+
+    resource <- registry[[data_path]]
+    if (is.null(resource)) {
+      return(NULL)
+    }
+
+    stored <- resource$token
+    if (length(stored) != 1L) {
+      return(NULL)
+    }
+    if (!identical(as.character(stored)[[1L]], candidate)) {
+      return(NULL)
+    }
+
+    resource
+  }
+
+  # Headers of every response that carries data. "no-store" keeps browsers and
+  # proxies from answering with a saved copy after the URL has been revoked.
+  data_headers <- list(
+    "Access-Control-Allow-Origin" = "*",
+    "Access-Control-Allow-Methods" = "GET, HEAD, OPTIONS",
+    "Access-Control-Allow-Headers" = "Range",
+    "Access-Control-Expose-Headers" = "Content-Length, Content-Range",
+    "Content-Encoding" = "identity",
+    "Referrer-Policy" = "no-referrer",
+    "Cache-Control" = "no-store"
+  )
+
+  # Plain digits: sprintf("%s", 100000) would give "1e+05"
+  bytes_string <- function(n) sprintf("%.0f", n)
+
+  # Serve a file, or the part of it named by a Range header
+  serve_file <- function(path, method, range_header) {
+    file_size <- file.info(path)$size
+    file_headers <- c(data_headers, list("Accept-Ranges" = "bytes"))
+    content_type <- list("Content-Type" = "application/octet-stream")
+
+    if (is.null(range_header) || range_header == "") {
+      headers <- c(
+        content_type,
+        list("Content-Length" = bytes_string(file_size)),
+        file_headers
+      )
+      if (method == "HEAD") {
+        return(list(
+          status = 200L,
+          headers = c(headers, list("Connection" = "close")),
+          body = raw(0)
+        ))
+      }
+      return(list(status = 200L, headers = headers, body = list(file = path)))
+    }
+
+    not_satisfiable <- function(message = "Range Not Satisfiable") {
+      list(
+        status = 416L,
+        headers = c(
+          file_headers,
+          list("Content-Range" = paste0("bytes */", bytes_string(file_size)))
+        ),
+        body = message
+      )
+    }
+
+    range_val <- gsub("\\s+", "", range_header)
+    if (grepl(",", range_val)) {
+      return(not_satisfiable("Multipart ranges not supported"))
+    }
+    matches <- regmatches(
+      range_val,
+      regexec("^bytes=(\\d*)-(\\d*)$", range_val)
+    )[[1]]
+    if (length(matches) < 3 || (matches[2] == "" && matches[3] == "")) {
+      return(not_satisfiable())
+    }
+
+    if (matches[2] == "") {
+      # "-N": the last N bytes
+      start <- max(0, file_size - as.numeric(matches[3]))
+      end <- file_size - 1
+    } else {
+      start <- as.numeric(matches[2])
+      end <- if (matches[3] == "") file_size - 1 else as.numeric(matches[3])
+      if (start > end) {
+        return(not_satisfiable())
+      }
+      # A range may ask for more than there is and then gets what is left
+      end <- min(end, file_size - 1)
+    }
+    if (start >= file_size) {
+      return(not_satisfiable())
+    }
+
+    # Limit how much is read into memory at once. HEAD reads nothing and keeps
+    # the full length, because DuckDB-Wasm takes the file size from it.
+    if (method != "HEAD") {
+      end <- min(end, start + max_chunk - 1)
+    }
+    headers <- c(
+      content_type,
+      list(
+        "Content-Range" = sprintf(
+          "bytes %s-%s/%s",
+          bytes_string(start),
+          bytes_string(end),
+          bytes_string(file_size)
+        ),
+        "Content-Length" = bytes_string(end - start + 1)
+      ),
+      file_headers
+    )
+    if (method == "HEAD") {
+      return(list(
+        status = 206L,
+        headers = c(headers, list("Connection" = "close")),
+        body = raw(0)
+      ))
+    }
+
+    con <- file(path, "rb")
+    on.exit(close(con))
+    seek(con, start)
+    list(
+      status = 206L,
+      headers = headers,
+      body = readBin(con, "raw", end - start + 1)
+    )
+  }
+
+  # Unified Handler
+  list(
+    call = function(req) {
+      path <- req$PATH_INFO
+      method <- req$REQUEST_METHOD
+
+      # 1. CORS Preflight (OPTIONS)
+      #
+      # Gated on the capability token: answering 204 for any path made
+      # the instance fingerprintable cross-origin, which is exactly
+      # what the token exists to prevent. A real client always
+      # preflights the tokenised URL it was handed, and a browser
+      # never calls the control plane.
+      if (method == "OPTIONS") {
+        if (is.null(resolve_resource(path))) {
+          return(not_found)
+        }
+        return(list(
+          status = 204L,
+          headers = list(
+            "Access-Control-Allow-Origin" = "*",
+            "Access-Control-Allow-Methods" = "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers" = "Range",
+            "Access-Control-Max-Age" = "86400",
+            "Referrer-Policy" = "no-referrer",
+            "Content-Length" = "0",
+            "Connection" = "close"
+          ),
+          body = raw(0)
+        ))
+      }
+
+      # 2. Control Plane (/__zs__/)
+      if (startsWith(path, "/__zs__/")) {
+        # An unauthenticated probe gets the same uniform 404 as any
+        # unknown path, not a 403: a distinct status at a fixed,
+        # guessable path identified a zeroserve instance on the first
+        # request and undid what gating the preflight bought. With a
+        # valid token an unknown control endpoint already answers this
+        # exact 404, so the two cases are indistinguishable.
+        #
+        # identical() rather than !=, and guarded on type and length,
+        # so a hostile header value can only miss. A comparison that
+        # signalled would escape the data branch's tryCatch and turn
+        # into a 500, which would be an oracle all over again.
+        token <- req$HTTP_X_ZEROSERVE_TOKEN
+        if (
+          !is.character(token) ||
+            length(token) != 1L ||
+            !identical(token, ipc_token)
+        ) {
+          return(not_found)
+        }
+
+        ctrl_path <- sub("^/__zs__", "", path)
+
+        if (ctrl_path != "/ping") {
+          write(
+            sprintf(
+              "[%s] Control Request: %s %s",
+              Sys.time(),
+              method,
+              ctrl_path
+            ),
+            log_file,
+            append = TRUE
+          )
+        }
+
+        if (method == "POST" && ctrl_path == "/register") {
+          tryCatch(
+            {
+              body_raw <- req$rook.input$read()
+              resource_info <- jsonlite::fromJSON(
+                rawToChar(body_raw),
+                simplifyVector = FALSE
+              )
+              # Serving a layer again revokes all its earlier URLs, also those
+              # under another path: "x.csv" replaces "x.txt".
+              layer_id <- resource_info$resource$layer_id
+              if (!is.null(layer_id)) {
+                for (key in ls(registry, all.names = TRUE)) {
+                  if (identical(registry[[key]]$layer_id, layer_id)) {
+                    rm(list = key, envir = registry)
+                  }
+                }
+              }
+              registry[[resource_info$path]] <- resource_info$resource
+              list(
+                status = 200L,
+                headers = list("Content-Type" = "application/json"),
+                body = "{\"status\": \"ok\"}"
+              )
+            },
+            error = function(e) {
+              list(
+                status = 500L,
+                headers = list("Content-Type" = "text/plain"),
+                body = as.character(e)
+              )
+            }
+          )
+        } else if (ctrl_path == "/ping") {
+          list(
+            status = 200L,
+            headers = list("Content-Type" = "application/json"),
+            body = "{\"status\": \"alive\"}"
+          )
+        } else if (ctrl_path == "/list") {
+          # Strip the capability tokens: /list output ends up in bug
+          # reports, and the registry keys are what callers need.
+          reg_list <- lapply(as.list(registry), function(r) {
+            r$token <- NULL
+            r
+          })
+          list(
+            status = 200L,
+            headers = list("Content-Type" = "application/json"),
+            body = jsonlite::toJSON(reg_list, auto_unbox = TRUE)
+          )
+        } else if (ctrl_path == "/clear") {
+          rm(list = names(registry), envir = registry)
+          list(
+            status = 200L,
+            headers = list("Content-Type" = "application/json"),
+            body = "{\"status\": \"cleared\"}"
+          )
+        } else {
+          list(status = 404L, headers = list(), body = "Not Found")
+        }
+      } else {
+        # 3. Data Plane
+        resource <- resolve_resource(path)
+        if (is.null(resource)) {
+          return(not_found)
+        }
+
+        tryCatch(
+          {
+            # identical() rather than ==: a record with a missing or
+            # malformed `type` must fall through to the uniform 404,
+            # not raise "argument is of length zero" and answer 500.
+            if (identical(resource$type, "file")) {
+              if (!file.exists(resource$path)) {
+                # Kept off the wire, on purpose: the response has to be
+                # byte-identical to every other rejection. The log is
+                # where this case is debuggable.
+                # Never log `path`: it carries the capability token,
+                # and logs get pasted into bug reports.
+                if (!exists(resource$path, envir = missing_logged)) {
+                  assign(resource$path, TRUE, envir = missing_logged)
+                  write(
+                    sprintf(
+                      "[%s] Backing file gone: %s",
+                      Sys.time(),
+                      resource$path
+                    ),
+                    log_file,
+                    append = TRUE
+                  )
+                }
+                return(not_found)
+              }
+              return(serve_file(resource$path, method, req$HTTP_RANGE))
+            } else if (identical(resource$type, "mori")) {
+              mapped_buf <- mori::map_shared(resource$shm_name)
+              if (is.null(mapped_buf)) {
+                # The shared memory is gone: R freed it or has quit
+                return(not_found)
+              }
+              return(list(
+                status = 200L,
+                headers = c(
+                  list("Content-Type" = "application/vnd.apache.arrow.stream"),
+                  data_headers
+                ),
+                body = mapped_buf
+              ))
+            }
+            not_found
+          },
+          error = function(e) {
+            write(
+              sprintf(
+                "[%s] Data Request Error: %s",
+                Sys.time(),
+                e$message
+              ),
+              log_file,
+              append = TRUE
+            )
+            list(
+              status = 500L,
+              headers = list("Access-Control-Allow-Origin" = "*"),
+              body = "Internal Server Error"
+            )
+          }
+        )
+      }
+    }
+  )
 }
 
 #' Start the background server for zeroserve
@@ -141,417 +574,34 @@ start_server <- function() {
 
   log_file <- tempfile("zeroserve_server_", fileext = ".log")
 
+  # The secret goes through a private file, not through the arguments: callr
+  # records those when OpenTelemetry tracing is on.
+  token_file <- tempfile("zeroserve_token_")
+  file.create(token_file)
+  Sys.chmod(token_file, "600")
+  writeLines(ipc_token, token_file)
+
+  # Appears once our own process holds the port. Only then is the secret sent
+  # there, so it never reaches another program listening on that port.
+  ready_file <- tempfile("zeroserve_ready_")
+  on.exit(unlink(c(token_file, ready_file)), add = TRUE)
+
+  make_app <- .zs_make_app
+  environment(make_app) <- globalenv()
+
   server <- callr::r_bg(
-    func = function(port, ipc_token, log_file, max_chunk) {
+    func = function(port, token_file, ready_file, log_file, max_chunk, make_app) {
       tryCatch(
         {
+          ipc_token <- readLines(token_file, warn = FALSE)
+          unlink(token_file)
+
           write(
             sprintf("[%s] Background Process Started", Sys.time()),
             log_file
           )
 
-          # Shared state for the registry
-          registry <- new.env(parent = emptyenv())
-
-          # Every data-plane rejection is this exact response: status 404, no
-          # headers at all, body "Not Found". A token-less probe therefore
-          # cannot tell a zeroserve instance from a closed port, and cannot
-          # read the rejection cross-origin either.
-          not_found <- list(
-            status = 404L,
-            headers = list(),
-            body = "Not Found"
-          )
-
-          # Backing files that have gone missing, so that the log line below
-          # is written once per file rather than once per request: a saved
-          # widget retrying a fetch would otherwise grow the log without
-          # bound on the single-threaded event loop.
-          missing_logged <- new.env(parent = emptyenv())
-
-          # Resolve a data-plane path to its resource, or NULL.
-          #
-          # Served URLs are "/<32 hex>/<registered path>", where the first
-          # segment is that resource's own capability token. A malformed
-          # segment, an unknown path and a token belonging to a different
-          # resource are all indistinguishable from each other: they return
-          # NULL, never an error and never a different status, so the endpoint
-          # is not an oracle for token or resource existence.
-          resolve_resource <- function(path) {
-            # Sliced on raw bytes because httpuv does not decode PATH_INFO, so
-            # an invalid UTF-8 path would make substr() throw and turn the
-            # uniform 404 into a 500. The hex segment is validated by byte
-            # code for the same reason: a regexp on an invalid multibyte
-            # string signals an error.
-            bytes <- charToRaw(path)
-
-            # "/" + 32 hex + "/", where that last "/" already begins the
-            # registered path: a path of exactly "/" is 34 bytes and must stay
-            # reachable, so the guard is 34 and not 35.
-            if (length(bytes) < 34L) {
-              return(NULL)
-            }
-            codes <- as.integer(bytes)
-            if (codes[1L] != 47L || codes[34L] != 47L) {
-              return(NULL)
-            }
-            hex <- codes[2:33]
-            if (
-              !all((hex >= 48L & hex <= 57L) | (hex >= 97L & hex <= 102L))
-            ) {
-              return(NULL)
-            }
-
-            candidate <- rawToChar(bytes[2:33])
-            # Keeps the leading "/" of the registered path.
-            data_path <- rawToChar(bytes[-seq_len(33L)])
-
-            resource <- registry[[data_path]]
-            if (is.null(resource)) {
-              return(NULL)
-            }
-
-            stored <- resource$token
-            if (length(stored) != 1L) {
-              return(NULL)
-            }
-            if (!identical(as.character(stored)[[1L]], candidate)) {
-              return(NULL)
-            }
-
-            resource
-          }
-
-          # Unified Handler
-          app <- list(
-            call = function(req) {
-              path <- req$PATH_INFO
-              method <- req$REQUEST_METHOD
-
-              # 1. CORS Preflight (OPTIONS)
-              #
-              # Gated on the capability token: answering 204 for any path made
-              # the instance fingerprintable cross-origin, which is exactly
-              # what the token exists to prevent. A real client always
-              # preflights the tokenised URL it was handed, and a browser
-              # never calls the control plane.
-              if (method == "OPTIONS") {
-                if (is.null(resolve_resource(path))) {
-                  return(not_found)
-                }
-                return(list(
-                  status = 204L,
-                  headers = list(
-                    "Access-Control-Allow-Origin" = "*",
-                    "Access-Control-Allow-Methods" = "GET, HEAD, OPTIONS",
-                    "Access-Control-Allow-Headers" = "Range",
-                    "Access-Control-Max-Age" = "86400",
-                    "Referrer-Policy" = "no-referrer",
-                    "Content-Length" = "0",
-                    "Connection" = "close"
-                  ),
-                  body = raw(0)
-                ))
-              }
-
-              # 2. Control Plane (/__zs__/)
-              if (startsWith(path, "/__zs__/")) {
-                # An unauthenticated probe gets the same uniform 404 as any
-                # unknown path, not a 403: a distinct status at a fixed,
-                # guessable path identified a zeroserve instance on the first
-                # request and undid what gating the preflight bought. With a
-                # valid token an unknown control endpoint already answers this
-                # exact 404, so the two cases are indistinguishable.
-                #
-                # identical() rather than !=, and guarded on type and length,
-                # so a hostile header value can only miss. A comparison that
-                # signalled would escape the data branch's tryCatch and turn
-                # into a 500, which would be an oracle all over again.
-                token <- req$HTTP_X_ZEROSERVE_TOKEN
-                if (
-                  !is.character(token) ||
-                    length(token) != 1L ||
-                    !identical(token, ipc_token)
-                ) {
-                  return(not_found)
-                }
-
-                ctrl_path <- sub("^/__zs__", "", path)
-
-                if (ctrl_path != "/ping") {
-                  write(
-                    sprintf(
-                      "[%s] Control Request: %s %s",
-                      Sys.time(),
-                      method,
-                      ctrl_path
-                    ),
-                    log_file,
-                    append = TRUE
-                  )
-                }
-
-                if (method == "POST" && ctrl_path == "/register") {
-                  tryCatch(
-                    {
-                      body_raw <- req$rook.input$read()
-                      resource_info <- jsonlite::fromJSON(
-                        rawToChar(body_raw),
-                        simplifyVector = FALSE
-                      )
-                      registry[[resource_info$path]] <- resource_info$resource
-                      list(
-                        status = 200L,
-                        headers = list("Content-Type" = "application/json"),
-                        body = "{\"status\": \"ok\"}"
-                      )
-                    },
-                    error = function(e) {
-                      list(
-                        status = 500L,
-                        headers = list("Content-Type" = "text/plain"),
-                        body = as.character(e)
-                      )
-                    }
-                  )
-                } else if (ctrl_path == "/ping") {
-                  list(
-                    status = 200L,
-                    headers = list("Content-Type" = "application/json"),
-                    body = "{\"status\": \"alive\"}"
-                  )
-                } else if (ctrl_path == "/list") {
-                  # Strip the capability tokens: /list output ends up in bug
-                  # reports, and the registry keys are what callers need.
-                  reg_list <- lapply(as.list(registry), function(r) {
-                    r$token <- NULL
-                    r
-                  })
-                  list(
-                    status = 200L,
-                    headers = list("Content-Type" = "application/json"),
-                    body = jsonlite::toJSON(reg_list, auto_unbox = TRUE)
-                  )
-                } else if (ctrl_path == "/clear") {
-                  rm(list = names(registry), envir = registry)
-                  list(
-                    status = 200L,
-                    headers = list("Content-Type" = "application/json"),
-                    body = "{\"status\": \"cleared\"}"
-                  )
-                } else {
-                  list(status = 404L, headers = list(), body = "Not Found")
-                }
-              } else {
-                # 3. Data Plane
-                resource <- resolve_resource(path)
-                if (is.null(resource)) {
-                  return(not_found)
-                }
-
-                tryCatch(
-                  {
-                    # Helper for data requests (to be hardened in next tier).
-                    # identical() rather than ==: a record with a missing or
-                    # malformed `type` must fall through to the uniform 404,
-                    # not raise "argument is of length zero" and answer 500.
-                    if (identical(resource$type, "file")) {
-                      if (!file.exists(resource$path)) {
-                        # Kept off the wire, on purpose: the response has to be
-                        # byte-identical to every other rejection. The log is
-                        # where this case is debuggable.
-                        # Never log `path`: it carries the capability token,
-                        # and logs get pasted into bug reports.
-                        if (!exists(resource$path, envir = missing_logged)) {
-                          assign(resource$path, TRUE, envir = missing_logged)
-                          write(
-                            sprintf(
-                              "[%s] Backing file gone: %s",
-                              Sys.time(),
-                              resource$path
-                            ),
-                            log_file,
-                            append = TRUE
-                          )
-                        }
-                        return(not_found)
-                      }
-                      file_size <- file.info(resource$path)$size
-                      range_header <- req$HTTP_RANGE
-                      common_headers <- list(
-                        "Access-Control-Allow-Origin" = "*",
-                        "Access-Control-Allow-Methods" = "GET, HEAD, OPTIONS",
-                        "Access-Control-Allow-Headers" = "Range",
-                        "Access-Control-Expose-Headers" = "Content-Length, Content-Range",
-                        "Content-Encoding" = "identity",
-                        "Referrer-Policy" = "no-referrer",
-                        "Accept-Ranges" = "bytes"
-                      )
-
-                      if (is.null(range_header) || range_header == "") {
-                        res_200 <- list(
-                          status = 200L,
-                          headers = c(
-                            list(
-                              "Content-Type" = "application/octet-stream",
-                              "Content-Length" = format(file_size, scientific = FALSE)
-                            ),
-                            common_headers
-                          ),
-                          body = list(file = resource$path)
-                        )
-                        if (method == "HEAD") {
-                          res_200$headers[["Connection"]] <- "close"
-                          res_200$body <- raw(0)
-                        }
-                        return(res_200)
-                      } else {
-                        # Robust Range parsing
-                        range_val <- gsub("\\s+", "", range_header)
-
-                        # Reject multipart ranges
-                        if (grepl(",", range_val)) {
-                          return(list(
-                            status = 416L,
-                            headers = common_headers,
-                            body = "Multipart ranges not supported"
-                          ))
-                        }
-
-                        range_match <- regexec(
-                          "^bytes=(\\d*)-(\\d*)$",
-                          range_val
-                        )
-                        matches <- regmatches(range_val, range_match)[[1]]
-
-                        if (length(matches) < 3) {
-                          return(list(
-                            status = 416L,
-                            headers = common_headers,
-                            body = "Range Not Satisfiable"
-                          ))
-                        }
-
-                        start_str <- matches[2]
-                        end_str <- matches[3]
-
-                        if (start_str == "" && end_str == "") {
-                          return(list(
-                            status = 416L,
-                            headers = common_headers,
-                            body = "Range Not Satisfiable"
-                          ))
-                        }
-
-                        if (start_str == "") {
-                          # Suffix-byte: last N bytes
-                          suffix_len <- as.numeric(end_str)
-                          start <- max(0, file_size - suffix_len)
-                          end <- file_size - 1
-                        } else {
-                          start <- as.numeric(start_str)
-                          end <- if (end_str == "") {
-                            file_size - 1
-                          } else {
-                            as.numeric(end_str)
-                          }
-                        }
-
-                        if (
-                          start >= file_size || end >= file_size || start > end
-                        ) {
-                          return(list(
-                            status = 416L,
-                            headers = common_headers,
-                            body = "Range Not Satisfiable"
-                          ))
-                        }
-
-                        chunk_size <- end - start + 1
-                        # OOM Protection
-                        if (chunk_size > max_chunk) {
-                          end <- start + max_chunk - 1
-                          chunk_size <- max_chunk
-                        }
-
-                        if (method == "HEAD") {
-                          return(list(
-                            status = 206L,
-                            headers = c(
-                              list(
-                                "Content-Type" = "application/octet-stream",
-                                "Content-Range" = sprintf(
-                                  "bytes %s-%s/%s",
-                                  start,
-                                  end,
-                                  file_size
-                                ),
-                                "Content-Length" = format(chunk_size, scientific = FALSE),
-                                "Connection" = "close"
-                              ),
-                              common_headers
-                            ),
-                            body = raw(0)
-                          ))
-                        }
-
-                        con <- file(resource$path, "rb")
-                        on.exit(close(con))
-                        seek(con, start)
-                        chunk <- readBin(con, "raw", chunk_size)
-                        return(list(
-                          status = 206L,
-                          headers = c(
-                            list(
-                              "Content-Type" = "application/octet-stream",
-                              "Content-Range" = sprintf(
-                                "bytes %s-%s/%s",
-                                start,
-                                end,
-                                file_size
-                              ),
-                              "Content-Length" = format(chunk_size, scientific = FALSE)
-                            ),
-                            common_headers
-                          ),
-                          body = chunk
-                        ))
-                      }
-                    } else if (identical(resource$type, "mori")) {
-                      mapped_buf <- mori::map_shared(resource$shm_name)
-                      return(list(
-                        status = 200L,
-                        headers = list(
-                          "Content-Type" = "application/vnd.apache.arrow.stream",
-                          "Content-Encoding" = "identity",
-                          "Access-Control-Allow-Origin" = "*",
-                          "Referrer-Policy" = "no-referrer"
-                        ),
-                        body = mapped_buf
-                      ))
-                    }
-                    not_found
-                  },
-                  error = function(e) {
-                    write(
-                      sprintf(
-                        "[%s] Data Request Error: %s",
-                        Sys.time(),
-                        e$message
-                      ),
-                      log_file,
-                      append = TRUE
-                    )
-                    list(
-                      status = 500L,
-                      headers = list("Access-Control-Allow-Origin" = "*"),
-                      body = "Internal Server Error"
-                    )
-                  }
-                )
-              }
-            }
-          )
+          app <- make_app(ipc_token, log_file, max_chunk)
 
           write(
             sprintf(
@@ -563,6 +613,7 @@ start_server <- function() {
             append = TRUE
           )
           httpuv::startServer("127.0.0.1", port, app = app)
+          file.create(ready_file)
 
           while (TRUE) {
             httpuv::service(1000)
@@ -579,9 +630,11 @@ start_server <- function() {
     },
     args = list(
       port = port,
-      ipc_token = ipc_token,
+      token_file = token_file,
+      ready_file = ready_file,
       log_file = log_file,
-      max_chunk = max_chunk
+      max_chunk = max_chunk,
+      make_app = make_app
     ),
     stderr = log_file,
     stdout = log_file
@@ -595,25 +648,30 @@ start_server <- function() {
   # Wait and verify
   success <- FALSE
   last_error <- "No error recorded"
-  for (i in 1:20) {
+  deadline <- Sys.time() + 15
+  while (Sys.time() < deadline) {
     # Check if process is still alive first
     if (!server$is_alive()) {
       last_error <- "Background process died"
       break
     }
 
-    res <- tryCatch(.send_ipc("/ping"), error = function(e) {
-      last_error <<- e$message
-      NULL
-    })
-    if (!is.null(res) && res$status == "alive") {
-      success <- TRUE
-      break
+    if (file.exists(ready_file)) {
+      res <- tryCatch(.send_ipc("/ping"), error = identity)
+      if (inherits(res, "error")) {
+        last_error <- conditionMessage(res)
+      } else if (identical(res$status, "alive")) {
+        success <- TRUE
+        break
+      }
     }
-    Sys.sleep(0.5)
+    Sys.sleep(0.1)
   }
 
   if (!success) {
+    # Do not leave a half-started process behind
+    server$kill()
+    .zs_reset_state()
     msg <- if (file.exists(log_file)) {
       tail(readLines(log_file, warn = FALSE), 20)
     } else {
@@ -626,6 +684,20 @@ start_server <- function() {
     ))
   }
   return(TRUE)
+}
+
+#' Forget the background server and everything it served
+#' @noRd
+.zs_reset_state <- function() {
+  .zeroserve_env$mori_buffers <- list()
+  if (length(.zeroserve_env$temp_files) > 0) {
+    unlink(.zeroserve_env$temp_files, recursive = TRUE)
+  }
+  .zeroserve_env$temp_files <- character(0)
+  .zeroserve_env$server <- NULL
+  .zeroserve_env$port <- NULL
+  .zeroserve_env$ipc_token <- NULL
+  invisible(NULL)
 }
 
 #' Send a command to the background IPC server
@@ -677,184 +749,6 @@ start_server <- function() {
   )
 
   return(result)
-}
-
-#' Internal data request handler (Test Helper)
-#'
-#' @note This must be kept in sync with the inline handler in start_server().
-#' @noRd
-.handle_data_request <- function(
-  req,
-  resource,
-  log_file,
-  max_chunk = 104857600L
-) {
-  method <- req$REQUEST_METHOD %||% "GET"
-
-  # Identical to the inline handler's uniform rejection.
-  not_found <- list(
-    status = 404L,
-    headers = list(),
-    body = "Not Found"
-  )
-
-  if (identical(resource$type, "file")) {
-    if (!file.exists(resource$path)) {
-      # The inline handler writes this once per backing file rather than once
-      # per request; here there is no event loop to protect.
-      write(
-        sprintf("[%s] Backing file gone: %s", Sys.time(), resource$path),
-        log_file,
-        append = TRUE
-      )
-      return(not_found)
-    }
-
-    file_size <- file.info(resource$path)$size
-    range_header <- req$HTTP_RANGE
-
-    common_headers <- list(
-      "Access-Control-Allow-Origin" = "*",
-      "Access-Control-Allow-Methods" = "GET, HEAD, OPTIONS",
-      "Access-Control-Allow-Headers" = "Range",
-      "Access-Control-Expose-Headers" = "Content-Length, Content-Range",
-      "Content-Encoding" = "identity",
-      "Referrer-Policy" = "no-referrer",
-      "Accept-Ranges" = "bytes"
-    )
-
-    if (is.null(range_header) || range_header == "") {
-      res_200 <- list(
-        status = 200L,
-        headers = c(
-          list(
-            "Content-Type" = "application/octet-stream",
-            "Content-Length" = format(file_size, scientific = FALSE)
-          ),
-          common_headers
-        ),
-        body = list(file = resource$path)
-      )
-      if (method == "HEAD") {
-        res_200$headers[["Connection"]] <- "close"
-        res_200$body <- raw(0)
-      }
-      return(res_200)
-    } else {
-      # Robust Range parsing
-      range_val <- gsub("\\s+", "", range_header)
-
-      # Reject multipart ranges
-      if (grepl(",", range_val)) {
-        return(list(
-          status = 416L,
-          headers = common_headers,
-          body = "Multipart ranges not supported"
-        ))
-      }
-
-      range_match <- regexec("^bytes=(\\d*)-(\\d*)$", range_val)
-      matches <- regmatches(range_val, range_match)[[1]]
-
-      if (length(matches) < 3) {
-        return(list(
-          status = 416L,
-          headers = common_headers,
-          body = "Range Not Satisfiable"
-        ))
-      }
-
-      start_str <- matches[2]
-      end_str <- matches[3]
-
-      if (start_str == "" && end_str == "") {
-        return(list(
-          status = 416L,
-          headers = common_headers,
-          body = "Range Not Satisfiable"
-        ))
-      }
-
-      if (start_str == "") {
-        # Suffix-byte: last N bytes
-        suffix_len <- as.numeric(end_str)
-        start <- max(0, file_size - suffix_len)
-        end <- file_size - 1
-      } else {
-        start <- as.numeric(start_str)
-        end <- if (end_str == "") file_size - 1 else as.numeric(end_str)
-      }
-
-      if (start >= file_size || end >= file_size || start > end) {
-        return(list(
-          status = 416L,
-          headers = common_headers,
-          body = "Range Not Satisfiable"
-        ))
-      }
-
-      chunk_size <- end - start + 1
-      # OOM Protection
-      if (chunk_size > max_chunk) {
-        end <- start + max_chunk - 1
-        chunk_size <- max_chunk
-      }
-
-      if (method == "HEAD") {
-        return(list(
-          status = 206L,
-          headers = c(
-            list(
-              "Content-Type" = "application/octet-stream",
-              "Content-Range" = sprintf(
-                "bytes %s-%s/%s",
-                start,
-                end,
-                file_size
-              ),
-              "Content-Length" = format(chunk_size, scientific = FALSE),
-              "Connection" = "close"
-            ),
-            common_headers
-          ),
-          body = raw(0)
-        ))
-      }
-
-      con <- file(resource$path, "rb")
-      on.exit(close(con))
-      seek(con, start)
-      chunk <- readBin(con, "raw", chunk_size)
-
-      return(list(
-        status = 206L,
-        headers = c(
-          list(
-            "Content-Type" = "application/octet-stream",
-            "Content-Range" = sprintf("bytes %s-%s/%s", start, end, file_size),
-            "Content-Length" = format(chunk_size, scientific = FALSE)
-          ),
-          common_headers
-        ),
-        body = chunk
-      ))
-    }
-  } else if (identical(resource$type, "mori")) {
-    # map buffer using mori
-    mapped_buf <- mori::map_shared(resource$shm_name)
-    return(list(
-      status = 200L,
-      headers = list(
-        "Content-Type" = "application/vnd.apache.arrow.stream",
-        "Content-Encoding" = "identity",
-        "Access-Control-Allow-Origin" = "*",
-        "Referrer-Policy" = "no-referrer"
-      ),
-      body = mapped_buf
-    ))
-  }
-
-  not_found
 }
 
 #' Check if the zeroserve background server is running
@@ -917,25 +811,15 @@ zs_server_logs <- function(n = 20) {
 #' zs_stop_server()
 #' }
 zs_stop_server <- function() {
-  if (!zs_server_status()) {
-    return(FALSE)
-  }
-
-  if (inherits(.zeroserve_env$server, "process")) {
+  was_running <- zs_server_status()
+  if (was_running) {
     .zeroserve_env$server$kill()
   }
 
-  # Clean up temp files
-  if (length(.zeroserve_env$temp_files) > 0) {
-    unlink(.zeroserve_env$temp_files, recursive = TRUE)
-    .zeroserve_env$temp_files <- character(0)
-  }
+  # Also when the process has died by itself
+  .zs_reset_state()
 
-  .zeroserve_env$server <- NULL
-  .zeroserve_env$port <- NULL
-  .zeroserve_env$ipc_token <- NULL
-
-  return(TRUE)
+  was_running
 }
 
 #' Clear the zeroserve resource registry
@@ -985,22 +869,41 @@ zs_clear_registry <- function() {
   return(TRUE)
 }
 
+#' Build the URL path for a layer
+#'
+#' Encodes everything that is not safe in a URL, such as spaces. The server
+#' compares paths as sent, so the encoded form is also what is registered.
+#'
+#' @param layer_id The layer identifier. "/" is kept as a separator.
+#' @param ext File extension without the dot, or `""`.
+#' @noRd
+.zs_resource_path <- function(layer_id, ext = "") {
+  if (!is.character(layer_id) || length(layer_id) != 1L || is.na(layer_id)) {
+    stop("`layer_id` must be a single string.", call. = FALSE)
+  }
+  name <- if (ext == "") layer_id else paste0(layer_id, ".", ext)
+  encoded <- utils::URLencode(enc2utf8(name), reserved = TRUE, repeated = TRUE)
+  paste0("/", gsub("%2F", "/", encoded, fixed = TRUE))
+}
+
 #' Register a resource with the background server
 #'
 #' A fresh capability token is minted for every registration and stored on the
 #' resource record, so a leaked URL exposes that one resource rather than the
-#' whole session. Re-registering the same `path` overwrites the record with a
-#' new token, which is what revokes the URL returned earlier for it;
+#' whole session. Registering the same path or the same `layer_id` again
+#' replaces the older records, which is what revokes their URLs;
 #' [zs_clear_registry()] drops the records outright.
 #'
 #' @param path The URL path (e.g., "/layer_1.arrow").
-#' @param resource A list describing the resource (type, and path or shm_name).
-#' @return The full localhost URL, including the resource's token.
+#' @param resource A list describing the resource (type, layer_id, and path or
+#'   shm_name).
+#' @return The full browser-facing URL, including the resource's token.
 #' @noRd
 register_resource <- function(path, resource) {
   if (startsWith(path, "/__zs__/")) {
     stop("Path prefix '/__zs__/' is reserved for internal control endpoints.")
   }
+  .zs_base_url() # Stop on an unusable option before anything is served
 
   start_server()
 

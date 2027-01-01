@@ -19,7 +19,8 @@ zs_serve_arrow(
 \item{query}{A SQL query string or simple table name. Required when \code{x} is a
 DuckDB connection.}
 
-\item{layer_id}{A unique identifier for this data stream.}
+\item{layer_id}{A unique identifier for this data stream. Serving the same
+\code{layer_id} again revokes its earlier URL.}
 
 \item{crs}{Optional Coordinate Reference System.}
 
@@ -28,7 +29,9 @@ DuckDB connection.}
 data progressively. Defaults to 1,000,000 rows.}
 }
 \value{
-A URL string pointing to the localhost background server.
+The URL to give to the browser, as one string. It contains a secret
+token, so treat it like a password. See \code{?"zeroserve-options"} for R sessions
+on another computer.
 }
 \description{
 Serve an object via In-Memory Arrow IPC (mori)

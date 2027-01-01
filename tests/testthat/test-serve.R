@@ -421,17 +421,21 @@ test_that("server handles CORS OPTIONS and HEAD requests", {
   writeLines("hello", temp_f)
   url <- zs_serve_file(temp_f, layer_id = "test_cors_head")
 
-  # OPTIONS
+  # OPTIONS, as a browser sends it before a cross-origin Range request
   h <- curl::new_handle()
   curl::handle_setopt(h, customrequest = "OPTIONS")
+  curl::handle_setheaders(
+    h,
+    "Origin" = "https://app.example.org",
+    "Access-Control-Request-Method" = "GET",
+    "Access-Control-Request-Headers" = "range"
+  )
   res_opt <- curl::curl_fetch_memory(url, handle = h)
   expect_equal(res_opt$status_code, 204)
-  headers_opt <- curl::parse_headers(res_opt$headers)
-  expect_true(any(grepl(
-    "Access-Control-Allow-Methods",
-    headers_opt,
-    ignore.case = TRUE
-  )))
+  headers_opt <- curl::parse_headers_list(res_opt$headers)
+  expect_equal(headers_opt[["access-control-allow-origin"]], "*")
+  expect_equal(headers_opt[["access-control-allow-methods"]], "GET, HEAD, OPTIONS")
+  expect_equal(headers_opt[["access-control-allow-headers"]], "Range")
 
   # HEAD
   h2 <- curl::new_handle()
@@ -735,12 +739,6 @@ test_that("zs_serve_parquet reprojects to longitude/latitude order", {
   expect_equal(xy$x, 10, tolerance = 1e-6)
   expect_equal(xy$y, 45, tolerance = 1e-6)
 })
-
-# Final cleanup for covr stability
-# We stop the server and clear all buffers to ensure no ALTREP/background
-# processes are alive when covr attempts to finalize the trace.
-zs_stop_server()
-zs_clear_registry()
 
 test_that("data plane requires the per-resource capability token", {
   skip_if_not_installed("httpuv")
@@ -1137,3 +1135,115 @@ test_that("an unauthenticated control-plane probe is indistinguishable", {
   expect_true("/test_ctrl_probe.txt" %in% names(zeroserve:::.send_ipc("/list")))
   expect_error(zeroserve:::.send_ipc("/no_such_endpoint"), "404")
 })
+
+test_that("re-serving a layer under another file type revokes the old URL", {
+  skip_if_not_installed("httpuv")
+  skip_if_not_installed("curl")
+  txt <- tempfile(fileext = ".txt")
+  csv <- tempfile(fileext = ".csv")
+  writeBin(charToRaw("old"), txt)
+  writeBin(charToRaw("new"), csv)
+  old_url <- zs_serve_file(txt, layer_id = "swap")
+  new_url <- zs_serve_file(csv, layer_id = "swap")
+  expect_uniform_404(curl::curl_fetch_memory(old_url))
+  expect_equal(rawToChar(curl::curl_fetch_memory(new_url)$content), "new")
+})
+
+test_that("layer names that need encoding give working URLs", {
+  skip_if_not_installed("httpuv")
+  skip_if_not_installed("curl")
+  f <- tempfile(fileext = ".txt")
+  writeBin(charToRaw("encoded"), f)
+  for (id in c("my layer", "a?b#c%d", "M\u00fcnchen", "group/it's")) {
+    res <- curl::curl_fetch_memory(zs_serve_file(f, layer_id = id))
+    expect_equal(res$status_code, 200L)
+    expect_equal(rawToChar(res$content), "encoded")
+  }
+})
+
+test_that("clearing the registry revokes a URL while the server keeps running", {
+  skip_if_not_installed("httpuv")
+  skip_if_not_installed("curl")
+  f <- tempfile(fileext = ".txt")
+  writeBin(charToRaw("secret"), f)
+  url <- zs_serve_file(f, layer_id = "test_clear_live")
+  expect_equal(curl::curl_fetch_memory(url)$status_code, 200L)
+  expect_true(zs_clear_registry())
+  expect_true(zs_server_status(ping = TRUE))
+  expect_uniform_404(curl::curl_fetch_memory(url))
+})
+
+test_that("a registry that could not be cleared is reported", {
+  skip_if_not_installed("httpuv")
+  f <- tempfile()
+  writeLines("x", f)
+  zs_serve_file(f, layer_id = "test_clear_fail")
+  testthat::local_mocked_bindings(
+    .send_ipc = function(...) stop("timed out"),
+    .package = "zeroserve"
+  )
+  expect_warning(cleared <- zs_clear_registry(), "may still be live")
+  expect_false(cleared)
+})
+
+test_that("an occupied port fails cleanly and never receives the secret", {
+  skip_if_not_installed("httpuv")
+  zs_stop_server()
+  seen <- 0
+  other <- httpuv::startServer("127.0.0.1", port <- httpuv::randomPort(), list(
+    call = function(req) {
+      seen <<- seen + 1
+      list(status = 404L, headers = list(), body = "other program")
+    }
+  ))
+  old <- options(zeroserve.port = port)
+  on.exit({
+    options(old)
+    other$stop()
+  })
+  expect_error(zeroserve:::start_server(), "Failed to start")
+  httpuv::service(200)
+  expect_equal(seen, 0)
+  expect_null(.zeroserve_env$server)
+  expect_null(.zeroserve_env$ipc_token)
+  expect_false(zs_server_status())
+})
+
+test_that("stopping frees everything, also after the process has died", {
+  skip_if_not_installed("httpuv")
+  zs_serve_arrow(data.frame(a = 1), layer_id = "test_stop")
+  expect_length(.zeroserve_env$mori_buffers, 1)
+  expect_true(zs_stop_server())
+  expect_length(.zeroserve_env$mori_buffers, 0)
+  expect_false(zs_stop_server())
+
+  zs_serve_arrow(data.frame(a = 1), layer_id = "test_stop")
+  .zeroserve_env$server$kill()
+  .zeroserve_env$server$wait(5000)
+  expect_false(zs_stop_server())
+  expect_length(.zeroserve_env$mori_buffers, 0)
+  expect_null(.zeroserve_env$server)
+})
+
+test_that("the secret is not among the arguments of the background process", {
+  skip_if_not_installed("httpuv")
+  zs_stop_server()
+  args <- NULL
+  real <- callr::r_bg
+  testthat::local_mocked_bindings(
+    r_bg = function(...) {
+      args <<- list(...)$args
+      real(...)
+    },
+    .package = "callr"
+  )
+  expect_true(zeroserve:::start_server())
+  expect_false(.zeroserve_env$ipc_token %in% unlist(Filter(is.character, args)))
+  expect_false(file.exists(args$token_file))
+})
+
+# Final cleanup for covr stability
+# We stop the server and clear all buffers to ensure no ALTREP/background
+# processes are alive when covr attempts to finalize the trace.
+zs_stop_server()
+zs_clear_registry()

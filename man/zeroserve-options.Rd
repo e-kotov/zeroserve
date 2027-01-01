@@ -16,17 +16,16 @@ a free port between 8000 and 9000 is chosen at server start.}
 \item{\code{zeroserve.max_chunk}}{Maximum number of bytes returned for a single
 HTTP Range request. Larger ranges are truncated to this size to bound
 server memory. Defaults to \code{104857600} (100 MB).}
-\item{\code{zeroserve.base_url}}{Base URL that a browser should use to reach the
-background server. Set it whenever the browser is not on the same machine
-as R: Posit Connect, containers with a published port, reverse proxies or
-SSH port forwarding. The served path, including the per-resource
-capability token, is appended to this value, and a trailing \code{/} is
-ignored. When unset, zeroserve returns \verb{http://127.0.0.1:<port>/...},
-translating it through \pkg{rstudioapi} when running inside RStudio
-Server or Posit Workbench. Give a scheme, host and optional path prefix
-only: a query string or fragment is appended verbatim and will not work.
-Serve over \code{https} when the page embedding the data is itself \code{https},
-or the browser will block the request as mixed content.}
+\item{\code{zeroserve.base_url}}{Public address of the background server, for
+browsers that are not on the same machine as R. The secret token and the
+path of the data are added to it. It must start with \verb{http://} or
+\verb{https://} and may have a path, but no query or fragment. Use \code{https}
+when the page that shows the data uses \code{https}, or the browser will
+block the request. The option only changes the URL. The server still listens on \verb{127.0.0.1}
+only, so a proxy on the R machine has to pass requests on to it. Set
+\code{zeroserve.port} as well, so that the proxy knows the port. When unset,
+zeroserve returns \verb{http://127.0.0.1:<port>/...}, translated through
+\pkg{rstudioapi} in RStudio Server and Posit Workbench.}
 }
 }
 
@@ -41,7 +40,10 @@ resource, and never anything registered afterwards.
 
 A URL is revoked by \code{\link[=zs_clear_registry]{zs_clear_registry()}}, by \code{\link[=zs_stop_server]{zs_stop_server()}}, or by
 serving the same \code{layer_id} again: the re-serve mints a new token, and the
-URL returned earlier for that layer stops working.
+URL returned earlier for that layer stops working. Served data is marked
+\code{Cache-Control: no-store}, but copies that were already downloaded cannot be
+recalled. A served file is read anew for every request, so a URL always
+shows the current content of the file.
 
 A request with a missing, malformed or mismatched token receives a 404 that
 is byte-identical to the one for an unknown path and carries no CORS headers,
@@ -57,7 +59,7 @@ rather than constructing one by hand, and do not publish it.
 }
 
 \examples{
-# A container that publishes the server port on a known host name:
+# A proxy passes https://analysis.example.org/zeroserve/ on to port 8080:
 \dontrun{
 options(
   zeroserve.port = 8080,

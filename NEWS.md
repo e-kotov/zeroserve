@@ -54,16 +54,34 @@
   which undid for a plain `GET` what gating the `OPTIONS` preflight bought. A
   request to `/__zs__/...` with a missing or wrong `X-Zeroserve-Token` now gets
   the same uniform 404 as an unknown path, which is also what an unknown
-  control endpoint already returned to an authenticated caller. Every response
-  the server gives an unauthenticated client is now byte-identical, whatever
-  the path or method.
+  control endpoint already returned to an authenticated caller. For the same
+  method, every unauthenticated request now gets the same answer, whatever the
+  path.
 
-* Served URLs are now correct for remote R sessions. On RStudio Server and Posit
-  Workbench the URL is translated through the proxy with
-  `rstudioapi::translateLocalUrl()`, and the new `zeroserve.base_url` option
-  overrides the address for Connect, containers, reverse proxies and SSH port
-  forwarding. Previously the returned `127.0.0.1` address pointed at the
-  viewer's laptop rather than the R host. See `?"zeroserve-options"`.
+* Served URLs can now be used from remote R sessions. On RStudio Server and
+  Posit Workbench the URL is translated with `rstudioapi::translateLocalUrl()`,
+  with a warning if that fails. The new `zeroserve.base_url` option sets the
+  public address when a reverse proxy passes requests on to the server. See
+  `?"zeroserve-options"` and the README for complete examples.
+
+* Serving a `layer_id` again now revokes its earlier URL even when the file type
+  changes, for example from `.txt` to `.csv`. Two things served under the same
+  `layer_id` are therefore no longer available side by side.
+
+* Served data is marked `Cache-Control: no-store`, so that a revoked URL is not
+  answered from a browser or proxy cache.
+
+* Range requests: a range that goes past the end of the file now returns the
+  rest of the file instead of an error, `Content-Range` no longer uses
+  scientific notation (`1e+05`), a range that starts after the end reports the
+  file size, and `HEAD` reports the full length of files larger than
+  `zeroserve.max_chunk`.
+
+* A `layer_id` with spaces or other special characters now gives a working URL.
+
+* `zs_stop_server()` frees shared memory and temporary files, also when the
+  background process has already died. A failed start no longer leaves a process
+  behind, and the internal secret is sent only after the server holds its port.
 
 * `zs_serve_arrow()` now serves `duckspatial_df` queries through DuckSpatial's
   native GeoArrow stream interface using disk-free, copy-minimized in-memory

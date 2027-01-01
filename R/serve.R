@@ -4,13 +4,16 @@
 #'   `nanoarrow_array_stream`, DuckDB connection, or DuckDB-backed lazy table.
 #' @param query A SQL query string or simple table name. Required when `x` is a
 #'   DuckDB connection.
-#' @param layer_id A unique identifier for this data stream.
+#' @param layer_id A unique identifier for this data stream. Serving the same
+#'   `layer_id` again revokes its earlier URL.
 #' @param crs Optional Coordinate Reference System.
 #' @param chunk_size Maximum rows per Arrow record batch for a
 #'   `duckspatial_df`. Smaller batches let streaming browser consumers render
 #'   data progressively. Defaults to 1,000,000 rows.
 #'
-#' @return A URL string pointing to the localhost background server.
+#' @return The URL to give to the browser, as one string. It contains a secret
+#'   token, so treat it like a password. See `?"zeroserve-options"` for R sessions
+#'   on another computer.
 #' @export
 #'
 #' @examples
@@ -40,6 +43,8 @@ zs_serve_arrow <- function(
 }
 
 .zs_serve_arrow_buffer <- function(buf, layer_id = "stream") {
+  path <- .zs_resource_path(layer_id, "arrow")
+
   # Share the raw vector via mori
   shared_buf <- mori::share(buf)
   shm_name <- mori::shared_name(shared_buf)
@@ -48,12 +53,11 @@ zs_serve_arrow <- function(
   # so it doesn't get garbage collected.
   .zeroserve_env$mori_buffers[[layer_id]] <- shared_buf
 
-  path <- sprintf("/%s.arrow", layer_id)
-
   url <- register_resource(
     path,
     list(
       type = "mori",
+      layer_id = layer_id,
       shm_name = shm_name
     )
   )
@@ -192,9 +196,12 @@ zs_serve_arrow <- function(
 #' Serve an existing file via HTTP with Range request support
 #'
 #' @param file_path Path to the file on disk.
-#' @param layer_id A unique identifier for this data stream.
+#' @param layer_id A unique identifier for this data stream. Serving the same
+#'   `layer_id` again revokes its earlier URL.
 #'
-#' @return A URL string pointing to the localhost background server.
+#' @return The URL to give to the browser, as one string. It contains a secret
+#'   token, so treat it like a password. See `?"zeroserve-options"` for R sessions
+#'   on another computer.
 #' @export
 #'
 #' @examples
@@ -214,17 +221,13 @@ zs_serve_file <- function(file_path, layer_id = "stream") {
   file_path <- normalizePath(file_path)
 
   # Use file extension as part of the path if possible
-  ext <- tools::file_ext(file_path)
-  path <- if (ext == "") {
-    sprintf("/%s", layer_id)
-  } else {
-    sprintf("/%s.%s", layer_id, ext)
-  }
+  path <- .zs_resource_path(layer_id, tools::file_ext(file_path))
 
   url <- register_resource(
     path,
     list(
       type = "file",
+      layer_id = layer_id,
       path = file_path
     )
   )
@@ -237,10 +240,13 @@ zs_serve_file <- function(file_path, layer_id = "stream") {
 #' @param data A DuckDB connection OR a spatial object (sf, data.frame, etc.).
 #' @param query A SQL query string or table name (required if 'data' is a connection).
 #' @param engine The engine to use for writing Parquet: "duckdb" or "arrow".
-#' @param layer_id A unique identifier for this data stream.
+#' @param layer_id A unique identifier for this data stream. Serving the same
+#'   `layer_id` again revokes its earlier URL.
 #' @param crs Optional Coordinate Reference System.
 #'
-#' @return A URL string pointing to the localhost background server.
+#' @return The URL to give to the browser, as one string. It contains a secret
+#'   token, so treat it like a password. See `?"zeroserve-options"` for R sessions
+#'   on another computer.
 #' @export
 #'
 #' @examples
@@ -260,9 +266,10 @@ zs_serve_parquet <- function(
 ) {
   engine <- match.arg(engine)
 
-  temp_dir <- tempfile(pattern = paste0("zeroserve_", layer_id))
+  .zs_resource_path(layer_id) # Stop on an unusable layer_id before any work
+  temp_dir <- tempfile("zeroserve_")
   dir.create(temp_dir, showWarnings = FALSE, recursive = TRUE)
-  file_path <- file.path(temp_dir, sprintf("%s.parquet", layer_id))
+  file_path <- file.path(temp_dir, "data.parquet")
 
   if (engine == "duckdb") {
     if (
@@ -335,7 +342,7 @@ zs_serve_parquet <- function(
       }
     }
 
-    copy_sql <- sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", sql, file_path)
+    copy_sql <- sprintf("COPY (%s) TO '%s' (FORMAT PARQUET)", sql, gsub("'", "''", file_path, fixed = TRUE))
     DBI::dbExecute(conn, copy_sql)
   } else {
     # Arrow Engine
