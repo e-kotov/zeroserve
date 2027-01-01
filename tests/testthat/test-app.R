@@ -4,6 +4,12 @@
 secret <- strrep("5e", 16)
 token <- strrep("ab", 16) # has letters, so that changing the case changes it
 not_found <- list(status = 404L, headers = list(), body = "Not Found")
+# The same answer to HEAD, which must not have a body
+not_found_head <- list(
+  status = 404L,
+  headers = list("Content-Length" = "9", "Connection" = "close"),
+  body = raw(0)
+)
 
 new_app <- function(max_chunk = 1000, log_file = tempfile()) {
   app <- zeroserve:::.zs_make_app(secret, log_file, max_chunk)
@@ -67,12 +73,81 @@ test_that("data needs exactly the right token", {
     paste0("/", strrep("0", 32), "/x.txt"),
     paste0("/", secret, "/x.txt"),
     paste0("//", token, "/x.txt"),
-    paste0("/", token, "//x.txt")
+    paste0("/", token, "/x.txt/"),
+    paste0("/", token, "/x%2Etxt%00"),
+    paste0("/", token, "/x.txt%"),
+    paste0("/", token, "/x.txt%2"),
+    paste0("/", token, "/x%252Etxt")
   )
   for (path in wrong) {
     for (method in c("GET", "HEAD", "POST", "OPTIONS")) {
-      expect_identical(app$request(path, method), not_found, info = paste(method, path))
+      expect_identical(
+        app$request(path, method),
+        if (method == "HEAD") not_found_head else not_found,
+        info = paste(method, path)
+      )
     }
+  }
+})
+
+test_that("a path that a proxy has rewritten still finds its resource", {
+  app <- new_app()
+  path <- zeroserve:::.zs_resource_path("a//it's r:o/w@x%41+M\u00fcnchen", "txt")
+  app$register(path, list(
+    type = "file", layer_id = "x", path = file_with("ok"), token = token
+  ))
+  rewritten <- c(
+    path,
+    # What nginx passes on: decoded, merged, and only partly encoded again
+    "/a/it's%20r:o/w@x%2541+M%C3%BCnchen.txt",
+    "/a/it's r:o/w@x%2541+M\u00fcnchen.txt"
+  )
+  for (p in rewritten) {
+    expect_equal(app$data(p)$status, 200L, info = p)
+  }
+  # Lower case hexadecimal digits mean the same
+  expect_equal(app$data(gsub("%3A", "%3a", path))$status, 200L)
+  # "%2541" stands for the text "%41", which is not "A"
+  expect_identical(app$data(sub("%2541", "A", path)), not_found)
+  expect_identical(app$data(path, token_used = strrep("0", 32)), not_found)
+})
+
+test_that("layers whose names differ only by a slash stay apart", {
+  app <- new_app()
+  one <- strrep("11", 16)
+  two <- strrep("22", 16)
+  app$register("/a/b.txt", list(
+    type = "file", layer_id = "a/b", path = file_with("one"), token = one
+  ))
+  app$register("/a//b.txt", list(
+    type = "file", layer_id = "a//b", path = file_with("two"), token = two
+  ))
+  served <- function(token) {
+    readLines(app$data("/a/b.txt", token_used = token)$body$file, warn = FALSE)
+  }
+  expect_equal(served(one), "one")
+  expect_equal(served(two), "two")
+})
+
+test_that("no answer to HEAD has a body, and its length is that of GET", {
+  app <- app_with_file()
+  shared <- mori::share(charToRaw("arrow bytes"))
+  app$register("/a.arrow", list(
+    type = "mori", layer_id = "a", shm_name = mori::shared_name(shared), token = token
+  ))
+  app$register("/bad", list(type = "file", layer_id = "bad", path = 5, token = token))
+  for (case in list(
+    list("/x.txt", NULL, 200L, "10"),
+    list("/a.arrow", NULL, 200L, "11"),
+    list("/x.txt", "bytes=10-", 416L, "21"),
+    list("/x.txt", "bytes=0-1,3-4", 416L, "30"),
+    list("/unknown", NULL, 404L, "9"),
+    list("/bad", NULL, 500L, "21")
+  )) {
+    res <- app$data(case[[1]], "HEAD", range = case[[2]])
+    expect_identical(res$body, raw(0), info = case[[1]])
+    expect_equal(res$status, case[[3]], info = case[[1]])
+    expect_equal(res$headers[["Content-Length"]], case[[4]], info = case[[1]])
   }
 })
 
@@ -258,13 +333,26 @@ test_that("unusable records give a 404, failures a 500 without details", {
   app$register("/x", memory)
   expect_identical(app$data("/x"), not_found)
 
-  testthat::local_mocked_bindings(
-    map_shared = function(...) stop("private details"),
-    .package = "mori"
-  )
+  app$register("/x", list(type = "file", layer_id = "x", path = 5, token = token))
   res <- app$data("/x")
   expect_equal(res$status, 500L)
   expect_equal(res$body, "Internal Server Error")
-  expect_match(app$log(), "private details")
+  expect_match(app$log(), "Data Request Error: invalid 'file' argument")
   expect_false(grepl(token, app$log(), fixed = TRUE))
+})
+
+test_that("shared memory that R has freed gives a 404, logged once", {
+  app <- new_app()
+  shared <- mori::share(as.raw(rep(1, 1024)))
+  name <- mori::shared_name(shared)
+  app$register("/x", list(
+    type = "mori", layer_id = "x", shm_name = name, token = token
+  ))
+  expect_equal(app$data("/x")$status, 200L)
+  rm(shared)
+  invisible(gc())
+  invisible(gc())
+  for (i in 1:3) expect_identical(app$data("/x"), not_found)
+  expect_length(gregexpr("Shared memory gone", app$log(), fixed = TRUE)[[1]], 1)
+  expect_match(app$log(), name, fixed = TRUE)
 })

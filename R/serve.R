@@ -49,10 +49,6 @@ zs_serve_arrow <- function(
   shared_buf <- mori::share(buf)
   shm_name <- mori::shared_name(shared_buf)
 
-  # Keep a reference to the shared buffer in the main process
-  # so it doesn't get garbage collected.
-  .zeroserve_env$mori_buffers[[layer_id]] <- shared_buf
-
   url <- register_resource(
     path,
     list(
@@ -61,6 +57,11 @@ zs_serve_arrow <- function(
       shm_name = shm_name
     )
   )
+
+  # Keep a reference to the shared buffer in the main process so it doesn't get
+  # garbage collected. Only now: if serving fails, the buffer behind the
+  # earlier URL of this layer has to stay.
+  .zeroserve_env$mori_buffers[[layer_id]] <- shared_buf
 
   url
 }
@@ -266,8 +267,11 @@ zs_serve_parquet <- function(
 ) {
   engine <- match.arg(engine)
 
-  .zs_resource_path(layer_id) # Stop on an unusable layer_id before any work
+  # Stop on an unusable layer_id before any work
+  .zs_resource_path(layer_id, "parquet")
   temp_dir <- tempfile("zeroserve_")
+  served <- FALSE
+  on.exit(if (!served) unlink(temp_dir, recursive = TRUE), add = TRUE)
   dir.create(temp_dir, showWarnings = FALSE, recursive = TRUE)
   file_path <- file.path(temp_dir, "data.parquet")
 
@@ -353,14 +357,17 @@ zs_serve_parquet <- function(
     # Use our robust spatial stream converter to ensure GeoArrow metadata
     # and CRS handling are consistent across the package.
     na_stream <- as_arrow_stream(data, crs = crs)
-    on.exit(na_stream$release())
+    on.exit(na_stream$release(), add = TRUE)
 
     # arrow::write_parquet can write directly from a nanoarrow stream
     arrow::write_parquet(na_stream, file_path)
   }
 
-  # Track temp file for cleanup
-  .zeroserve_env$temp_files <- c(.zeroserve_env$temp_files, file_path)
+  url <- zs_serve_file(file_path, layer_id)
 
-  zs_serve_file(file_path, layer_id)
+  # Track temp file for cleanup. Only now, because starting a server after a
+  # crash removes the files of the previous one.
+  .zeroserve_env$temp_files <- c(.zeroserve_env$temp_files, file_path)
+  served <- TRUE
+  url
 }

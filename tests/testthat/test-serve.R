@@ -1225,6 +1225,41 @@ test_that("stopping frees everything, also after the process has died", {
   expect_null(.zeroserve_env$server)
 })
 
+test_that("a replacement that fails leaves the earlier URL working", {
+  skip_if_not_installed("httpuv")
+  on.exit(zs_stop_server())
+  status <- function(url) {
+    handle <- curl::new_handle(noproxy = "*", timeout = 5)
+    curl::curl_fetch_memory(url, handle = handle)$status_code
+  }
+  url <- zs_serve_arrow(data.frame(a = 1), layer_id = "test_replace")
+  old <- options(zeroserve.base_url = "https://example.org/x?bad=1")
+  expect_error(zs_serve_arrow(data.frame(a = 2), layer_id = "test_replace"))
+  options(old)
+  invisible(gc())
+  invisible(gc())
+  expect_equal(status(url), 200L)
+})
+
+test_that("a new server after a crash does not keep the old data", {
+  skip_if_not_installed("httpuv")
+  skip_if_not_installed("arrow")
+  on.exit(zs_stop_server())
+  zs_serve_arrow(data.frame(a = 1), layer_id = "test_crash_old")
+  zs_serve_parquet(data.frame(a = 1), engine = "arrow", layer_id = "test_crash_file")
+  old_file <- .zeroserve_env$temp_files
+  expect_true(all(file.exists(old_file)))
+  .zeroserve_env$server$kill()
+  .zeroserve_env$server$wait(5000)
+
+  url <- zs_serve_parquet(data.frame(a = 2), engine = "arrow", layer_id = "test_crash_new")
+  expect_length(.zeroserve_env$mori_buffers, 0)
+  expect_false(any(file.exists(old_file)))
+  expect_length(.zeroserve_env$temp_files, 1)
+  handle <- curl::new_handle(noproxy = "*", timeout = 5)
+  expect_equal(curl::curl_fetch_memory(url, handle = handle)$status_code, 200L)
+})
+
 test_that("the secret is not among the arguments of the background process", {
   skip_if_not_installed("httpuv")
   zs_stop_server()

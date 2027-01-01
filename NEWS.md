@@ -77,10 +77,20 @@
   file size, and `HEAD` reports the full length of files larger than
   `zeroserve.max_chunk`.
 
-* A `layer_id` with spaces or other special characters now gives a working URL.
+* A `layer_id` with spaces or other special characters now gives a working URL,
+  also through a reverse proxy that rewrites such characters. `.` and `..` are
+  refused as path parts, because browsers remove them from the URL.
+
+* A request for an Arrow table whose shared memory has been freed gets a 404
+  instead of a 500. If serving a layer again fails, its earlier URL keeps
+  working.
+
+* Answers to `HEAD` never have a body, which could confuse clients that reuse a
+  connection.
 
 * `zs_stop_server()` frees shared memory and temporary files, also when the
-  background process has already died. A failed start no longer leaves a process
+  background process has already died, and a new server after a crash does the
+  same. A failed start no longer leaves a process
   behind, and the internal secret is sent only after the server holds its port.
 
 * `zs_serve_arrow()` now serves `duckspatial_df` queries through DuckSpatial's

@@ -122,6 +122,10 @@ test_that(".zs_resource_path gives paths that are safe in a URL", {
   expect_equal(path("M\u00fcnchen"), "/M%C3%BCnchen")
   expect_equal(path("group/layer", "arrow"), "/group/layer.arrow")
   expect_equal(path(""), "/")
+  expect_equal(path("a..b/.c", "txt"), "/a..b/.c.txt")
+  for (bad in c("..", ".", "a/../b", "../b", "a/..")) {
+    expect_error(path(bad), "path part")
+  }
   for (bad in list(NA_character_, c("a", "b"), 1, NULL)) {
     expect_error(path(bad), "single string")
   }
