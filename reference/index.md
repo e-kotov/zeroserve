@@ -15,3 +15,7 @@
   : Stop the background zeroserve server
 - [`zs_clear_registry()`](https://e-kotov.github.io/zeroserve/reference/zs_clear_registry.md)
   : Clear the zeroserve resource registry
+- [`zs_server_status()`](https://e-kotov.github.io/zeroserve/reference/zs_server_status.md)
+  : Check if the zeroserve background server is running
+- [`zs_server_logs()`](https://e-kotov.github.io/zeroserve/reference/zs_server_logs.md)
+  : Get the background server logs

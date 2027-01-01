@@ -5,14 +5,27 @@ Serve an object via In-Memory Arrow IPC (mori)
 ## Usage
 
 ``` r
-zs_serve_arrow(x, layer_id = "stream", crs = NULL)
+zs_serve_arrow(
+  x,
+  query = NULL,
+  layer_id = "stream",
+  crs = NULL,
+  chunk_size = 1e+06
+)
 ```
 
 ## Arguments
 
 - x:
 
-  A spatial object (e.g. `sf`, `duckspatial_df`).
+  A spatial object (e.g. `sf`, `duckspatial_df`), data frame,
+  `nanoarrow_array_stream`, DuckDB connection, or DuckDB-backed lazy
+  table.
+
+- query:
+
+  A SQL query string or simple table name. Required when `x` is a DuckDB
+  connection.
 
 - layer_id:
 
@@ -21,6 +34,12 @@ zs_serve_arrow(x, layer_id = "stream", crs = NULL)
 - crs:
 
   Optional Coordinate Reference System.
+
+- chunk_size:
+
+  Maximum rows per Arrow record batch for a `duckspatial_df`. Smaller
+  batches let streaming browser consumers render data progressively.
+  Defaults to 1,000,000 rows.
 
 ## Value
 

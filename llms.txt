@@ -1,14 +1,14 @@
 # zeroserve: High-Performance Inter-Process Communication and Data Serving
 
-A high-performance, frontend-agnostic transport layer that streams large
-datasets directly to the browser for use in `htmlwidgets`, `Shiny` apps,
-or custom web frontends.
+A high-performance, frontend-agnostic transport layer that serves data
+to browsers for use in `htmlwidgets`, `Shiny` apps, or custom web
+frontends.
 
-`zeroserve` leverages zero-copy **Arrow IPC** streams (via shared
-memory) or **HTTP Range requests** (for disk-based files) to bypass the
-bottlenecks of JSON serialization. While general-purpose, it provides
-specialized support for DuckDB, sf, and Arrow objects, bridging R memory
-to web visualizations with minimal overhead.
+`zeroserve` provides disk-free, copy-minimized **Arrow IPC** transport
+(via shared memory) or **HTTP Range requests** for disk-backed files.
+Arrow inputs are serialized to one in-memory IPC buffer and copied once
+into Mori shared memory; the complete result is materialized before the
+URL is returned.
 
 ## Installation
 
@@ -24,8 +24,8 @@ pak::pak("e-kotov/zeroserve")
 
 ### Serving an Arrow Stream (In-Memory)
 
-Serve an `sf` object directly from R memory to a local URL with zero
-copies.
+Serve an `sf` object from R memory at a local URL without a temporary
+Arrow payload file.
 
 ``` r
 
@@ -39,22 +39,61 @@ url <- zs_serve_arrow(nc)
 # [1] "http://127.0.0.1:8080/stream.arrow"
 ```
 
-### Serving a Parquet File (Out-of-Core)
-
-Serve a massive DuckDB table as a Parquet stream supporting HTTP Range
-requests.
+DuckSpatial queries can use their native GeoArrow stream. This prepares
+the data for fast browser rendering and avoids a data attachment file:
 
 ``` r
 
-library(DBI)
-con <- dbConnect(duckdb::duckdb())
+countries <- duckspatial::ddbs_open_dataset(
+  system.file("spatial/countries.geojson", package = "duckspatial")
+)
+url <- zs_serve_arrow(countries, layer_id = "countries")
 
-# ... perform massive DuckDB operations ...
-
-# Serve the result as a streamable Parquet file
-url <- zs_serve_parquet(con, "SELECT * FROM massive_table")
-# [1] "http://127.0.0.1:8080/stream.parquet"
+mapgl::maplibre(projection = "mercator") |>
+  deckglgeoarrow::addSource(id = "countries", url = url) |>
+  deckglgeoarrow::addGeoArrowPolygonLayer(
+    source = "countries",
+    layer_id = "countries",
+    geom_column_name = attr(countries, "sf_column"),
+    tooltip = "NAME_ENGL"
+  )
 ```
+
+In contrast, passing an object through `geoarrowWidget(data =)` writes
+an attachment file. For web maps, transform coordinates lazily in
+DuckSpatial to the longitude/latitude CRS expected by the renderer
+before serving.
+
+### Serving DuckSpatial as GeoParquet (Out-of-Core)
+
+Use GeoParquet when minimizing preparation time in R matters more than
+browser decode time. DuckSpatial already stores geometry as WKB, the
+geometry encoding used by GeoParquet, so DuckDB can write the query
+result directly. This avoids converting WKB to native GeoArrow and
+avoids building a complete in-memory Arrow IPC buffer before the URL is
+returned.
+
+``` r
+
+countries <- duckspatial::ddbs_open_dataset(
+  system.file("spatial/countries.geojson", package = "duckspatial")
+)
+
+# Keep filtering and transformation lazy in DuckDB.
+selected <- countries |>
+  dplyr::filter(CONTINENT == "Europe")
+
+# DuckDB writes GeoParquet directly; zeroserve hosts the file with HTTP ranges.
+url <- zs_serve_parquet(selected, layer_id = "countries")
+# [1] "http://127.0.0.1:8080/countries.parquet"
+```
+
+The browser must decode the WKB geometry before rendering. Use
+[`zs_serve_arrow()`](https://e-kotov.github.io/zeroserve/reference/zs_serve_arrow.md)
+instead when time to first map render matters more than server-side
+preparation time.
+[`zs_serve_parquet()`](https://e-kotov.github.io/zeroserve/reference/zs_serve_parquet.md)
+also accepts a DuckDB connection plus a table name or SQL query.
 
 ## How it works
 
@@ -63,9 +102,11 @@ url <- zs_serve_parquet(con, "SELECT * FROM massive_table")
     [callr](https://callr.r-lib.org)) running an
     [httpuv](https://rstudio.github.io/httpuv/) server.
 2.  **The Data:**
-    - For **Arrow**, data is shared via POSIX shared memory (using
-      [mori](https://shikokuchuo.net/mori/)), allowing the background
-      server to read R’s memory with zero overhead.
+    - For **Arrow**, the complete result is serialized into an R raw
+      vector, copied once into POSIX shared memory using
+      [mori](https://mori.r-lib.org), and retained for the URL lifetime.
+      The background server maps that shared buffer without another
+      parent-to-server R copy.
     - For **Parquet**, data is written to a temporary file, which the
       server then hosts with support for partial content requests.
 3.  **The Lifecycle:** The background server and its associated
@@ -109,6 +150,10 @@ MIT + file LICENSE
   : Stop the background zeroserve server
 - [`zs_clear_registry()`](https://e-kotov.github.io/zeroserve/reference/zs_clear_registry.md)
   : Clear the zeroserve resource registry
+- [`zs_server_status()`](https://e-kotov.github.io/zeroserve/reference/zs_server_status.md)
+  : Check if the zeroserve background server is running
+- [`zs_server_logs()`](https://e-kotov.github.io/zeroserve/reference/zs_server_logs.md)
+  : Get the background server logs
 
 # Articles
 

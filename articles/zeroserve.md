@@ -1,15 +1,16 @@
 # Introduction to zeroserve
 
-`zeroserve` provides a high-performance transport layer for streaming
-large datasets from R to web frontends. It is designed to be
-frontend-agnostic and supports various data formats and sources.
+`zeroserve` provides a high-performance transport layer for serving data
+from R to web frontends. It is frontend-agnostic and supports various
+data formats and sources.
 
 ## Core Concepts
 
 The package focuses on two main methods of serving data:
 
-1.  **Arrow IPC Streams:** Best for in-memory data that should be shared
-    with minimal overhead using shared memory.
+1.  **Arrow IPC Streams:** Disk-free, copy-minimized transport for data
+    that fits in R, Mori shared memory, and browser memory. The complete
+    result is serialized before the URL is returned.
 2.  **Parquet Files:** Best for larger-than-memory data or data already
     on disk, served via HTTP with support for range requests.
 
@@ -25,7 +26,7 @@ library(zeroserve)
 library(sf)
 ```
 
-    Linking to GEOS 3.12.1, GDAL 3.8.4, PROJ 9.4.0; sf_use_s2() is TRUE
+    Linking to GEOS 3.14.1, GDAL 3.12.2, PROJ 9.7.1; sf_use_s2() is TRUE
 
 ``` r
 
@@ -37,7 +38,7 @@ url <- zs_serve_arrow(nc)
 print(url)
 ```
 
-    [1] "http://127.0.0.1:8045/stream.arrow"
+    [1] "http://127.0.0.1:8224/stream.arrow"
 
 ``` r
 
@@ -47,7 +48,7 @@ res <- curl::curl_fetch_memory(url)
 cat("Fetched", length(res$content), "bytes of Arrow IPC data\n")
 ```
 
-    Fetched 56656 bytes of Arrow IPC data
+    Fetched 56728 bytes of Arrow IPC data
 
 ``` r
 
@@ -56,6 +57,46 @@ zs_stop_server()
 ```
 
     [1] TRUE
+
+### Serving native DuckSpatial GeoArrow to MapGL
+
+DuckSpatial stays lazy until
+[`zs_serve_arrow()`](https://e-kotov.github.io/zeroserve/reference/zs_serve_arrow.md)
+requests its native GeoArrow stream. ZeroServe then materializes the
+complete Arrow IPC result in memory and exposes it over HTTP without
+creating a temporary Arrow payload file.
+
+``` r
+
+library(duckspatial)
+library(zeroserve)
+library(mapgl)
+library(deckglgeoarrow)
+
+countries <- ddbs_open_dataset(
+  system.file("spatial/countries.geojson", package = "duckspatial")
+)
+
+url <- zs_serve_arrow(countries, layer_id = "countries")
+
+maplibre(projection = "mercator") |>
+  addSource(id = "countries", url = url) |>
+  addGeoArrowPolygonLayer(
+    source = "countries",
+    layer_id = "countries",
+    geom_column_name = attr(countries, "sf_column"),
+    tooltip = "NAME_ENGL"
+  )
+```
+
+This URL route differs from `geoarrowWidget(data =)`, which writes an
+attachment file. Map renderers expect longitude/latitude coordinates;
+apply any needed transform lazily in DuckSpatial before calling
+[`zs_serve_arrow()`](https://e-kotov.github.io/zeroserve/reference/zs_serve_arrow.md).
+For results too large to fit comfortably in memory, filter or aggregate
+first, or use disk-backed
+[`zs_serve_parquet()`](https://e-kotov.github.io/zeroserve/reference/zs_serve_parquet.md)/[`zs_serve_file()`](https://e-kotov.github.io/zeroserve/reference/zs_serve_file.md)
+when the frontend supports those formats.
 
 ### Serving a Parquet File
 
@@ -68,6 +109,18 @@ library(DBI)
 
 # Connect to DuckDB
 con <- dbConnect(duckdb::duckdb())
+```
+
+    duckdb keeps downloaded extensions and secrets in a temporary directory:
+    ℹ /tmp/RtmpgjH2bx/duckdb
+    This is removed when the R session ends.
+    • Extensions are re-downloaded each session.
+    • Secrets are lost.
+    ℹ Run duckdb(shared_home = TRUE) (or create ~/.duckdb) to keep them (suitable for most users).
+    ℹ Run duckdb(shared_home = FALSE) to accept the temporary directory (and silence this message).
+    ℹ See ?duckdb_storage for details and alternatives.
+
+``` r
 
 # Load built-in data into DuckDB
 dbWriteTable(con, "mtcars", mtcars)
@@ -77,7 +130,7 @@ url <- zs_serve_parquet(con, "SELECT * FROM mtcars", layer_id = "cars")
 print(url)
 ```
 
-    [1] "http://127.0.0.1:8305/cars.parquet"
+    [1] "http://127.0.0.1:8455/cars.parquet"
 
 ``` r
 
@@ -107,50 +160,107 @@ zs_stop_server()
 
 ``` r
 
-dbDisconnect(con, shutdown = TRUE)
+dbDisconnect(con)
 ```
 
 ## Advanced: HTTP Range Requests
 
-One of the key features of `zeroserve` is its support for HTTP Range
-requests. This allows client-side applications (like those using
-[DuckDB-Wasm](https://duckdb.org/docs/api/wasm/overview)) to fetch only
-the specific parts of a Parquet file they need, rather than downloading
-the entire file.
+One of the key features of `zeroserve` is its robust support for HTTP
+Range requests (RFC 7233). This allows client-side applications (like
+those using [DuckDB-Wasm](https://duckdb.org/docs/api/wasm/overview)) to
+fetch only the specific parts of a Parquet file they need.
+
+The handler is hardened to handle various client styles, including those
+that add extra whitespace or use suffix-byte ranges:
 
 ``` r
 
-library(zeroserve)
-
-# Serve a file (e.g., the built-in mtcars as a temp file)
+# Serve a file
 temp_p <- tempfile(fileext = ".parquet")
 arrow::write_parquet(mtcars, temp_p)
 url <- zs_serve_file(temp_p)
 
-# Fetch only the first 100 bytes using a Range header
+# Fetch a range with non-standard whitespace (handled automatically)
 h <- curl::new_handle()
-curl::handle_setheaders(h, Range = "bytes=0-99")
+curl::handle_setheaders(h, Range = " bytes = 0 - 99 ")
 res <- curl::curl_fetch_memory(url, handle = h)
 
-# Check the response
-print(res$status_code) # Should be 206 (Partial Content)
+# Parse and check headers
+headers <- curl::parse_headers(res$headers)
+print(res$status_code) # 206 (Partial Content)
 ```
 
     [1] 206
 
 ``` r
 
-cat("Fetched", length(res$content), "bytes\n")
+print(grep("Content-Range", headers, value = TRUE, ignore.case = TRUE))
 ```
 
-    Fetched 100 bytes
+    [1] "Content-Range: bytes 0-99/5211"
+    [2] "Access-Control-Expose-Headers: Content-Length, Content-Range"
 
 ``` r
 
-print(res$headers["content-range"])
+# Fetch only the last 500 bytes (suffix range)
+curl::handle_setheaders(h, Range = "bytes=-500")
+res_suffix <- curl::curl_fetch_memory(url, handle = h)
+cat("Fetched last", length(res_suffix$content), "bytes\n")
 ```
 
-    [1] 00
+    Fetched last 500 bytes
+
+## Monitoring and Maintenance
+
+### Server Status
+
+You can check if the server is running using
+[`zs_server_status()`](https://e-kotov.github.io/zeroserve/reference/zs_server_status.md).
+For a more thorough check, use `ping = TRUE` to verify that the
+background event loop is actually responsive:
+
+``` r
+
+# Basic process check
+zs_server_status()
+```
+
+    [1] TRUE
+
+``` r
+
+# Deep health check (via IPC ping)
+zs_server_status(ping = TRUE)
+```
+
+    [1] TRUE
+
+### Logging
+
+If you encounter issues, you can inspect the last few lines of the
+background server log:
+
+``` r
+
+zs_server_logs(n = 10)
+```
+
+    [1] "[2027-01-01 15:57:45.949347] Background Process Started"
+    [2] "[2027-01-01 15:57:45.949697] Starting HTTP server on port 8475..."
+    [3] "[2027-01-01 15:57:46.271726] Control Request: POST /register"     
+
+## Web Compatibility (CORS)
+
+`zeroserve` is designed to work seamlessly with modern web browsers. It
+includes built-in support for **CORS (Cross-Origin Resource Sharing)**,
+including `OPTIONS` preflight requests. This means you can point tools
+like [Deck.gl](https://deck.gl/) or
+[geoarrow-js](https://github.com/geoarrow/geoarrow-js) directly at the
+`zeroserve` URL without needing an intermediate proxy.
+
+## Next Steps
+
+For more information, please refer to the function documentation.
 
 ``` r
 
@@ -159,6 +269,13 @@ zs_stop_server()
 ```
 
     [1] TRUE
+
+``` r
+
+zs_server_status()
+```
+
+    [1] FALSE
 
 ## Next Steps
 

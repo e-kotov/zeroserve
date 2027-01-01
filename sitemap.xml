@@ -7,11 +7,14 @@
 <url><loc>https://e-kotov.github.io/zeroserve/articles/zeroserve.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/authors.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/index.html</loc></url>
+<url><loc>https://e-kotov.github.io/zeroserve/news/index.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/reference/index.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/reference/zs_clear_registry.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/reference/zs_serve_arrow.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/reference/zs_serve_file.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/reference/zs_serve_parquet.html</loc></url>
+<url><loc>https://e-kotov.github.io/zeroserve/reference/zs_server_logs.html</loc></url>
+<url><loc>https://e-kotov.github.io/zeroserve/reference/zs_server_status.html</loc></url>
 <url><loc>https://e-kotov.github.io/zeroserve/reference/zs_stop_server.html</loc></url>
 </urlset>
 
