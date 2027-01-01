@@ -37,6 +37,7 @@ Suggests:
     dplyr,
     DBI,
     knitr,
+    parallel,
     rmarkdown,
     quarto,
     rstudioapi,

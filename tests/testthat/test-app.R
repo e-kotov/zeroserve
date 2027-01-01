@@ -56,6 +56,10 @@ app_with_file <- function(text = "0123456789", ...) {
   app
 }
 
+log_count <- function(app, text) {
+  lengths(regmatches(app$log(), gregexpr(text, app$log(), fixed = TRUE)))
+}
+
 test_that("data needs exactly the right token", {
   app <- app_with_file()
   expect_equal(app$data("/x.txt")$status, 200L)
@@ -314,7 +318,7 @@ test_that("a file that is gone gives the ordinary 404 and one log line", {
   app$register("/x.txt", list(type = "file", layer_id = "x", path = path, token = token))
   unlink(path)
   for (i in 1:3) expect_identical(app$data("/x.txt"), not_found)
-  expect_length(gregexpr("Backing file gone", app$log(), fixed = TRUE)[[1]], 1)
+  expect_equal(log_count(app, "Backing file gone"), 1)
   expect_false(grepl(token, app$log(), fixed = TRUE))
 })
 
@@ -353,6 +357,6 @@ test_that("shared memory that R has freed gives a 404, logged once", {
   invisible(gc())
   invisible(gc())
   for (i in 1:3) expect_identical(app$data("/x"), not_found)
-  expect_length(gregexpr("Shared memory gone", app$log(), fixed = TRUE)[[1]], 1)
+  expect_equal(log_count(app, "Shared memory gone"), 1)
   expect_match(app$log(), name, fixed = TRUE)
 })

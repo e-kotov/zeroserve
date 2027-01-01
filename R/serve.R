@@ -365,8 +365,7 @@ zs_serve_parquet <- function(
 
   url <- zs_serve_file(file_path, layer_id)
 
-  # Track temp file for cleanup. Only now, because starting a server after a
-  # crash removes the files of the previous one.
+  # Track temp file for cleanup
   .zeroserve_env$temp_files <- c(.zeroserve_env$temp_files, file_path)
   served <- TRUE
   url

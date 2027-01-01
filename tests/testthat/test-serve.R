@@ -1254,10 +1254,63 @@ test_that("a new server after a crash does not keep the old data", {
 
   url <- zs_serve_parquet(data.frame(a = 2), engine = "arrow", layer_id = "test_crash_new")
   expect_length(.zeroserve_env$mori_buffers, 0)
-  expect_false(any(file.exists(old_file)))
-  expect_length(.zeroserve_env$temp_files, 1)
+  again <- zs_serve_file(old_file, layer_id = "test_crash_again")
+  for (u in c(url, again)) {
+    handle <- curl::new_handle(noproxy = "*", timeout = 5)
+    expect_equal(curl::curl_fetch_memory(u, handle = handle)$status_code, 200L)
+  }
+  # Both files are still known, and go when the server is stopped
+  files <- .zeroserve_env$temp_files
+  expect_length(files, 2)
+  zs_stop_server()
+  expect_false(any(file.exists(files)))
+})
+
+test_that("a URL that cannot be made leaves the earlier one working", {
+  skip_if_not_installed("httpuv")
+  on.exit(zs_stop_server())
+  url <- zs_serve_arrow(data.frame(a = 1), layer_id = "test_translate")
+  testthat::with_mocked_bindings(
+    expect_error(
+      zs_serve_arrow(data.frame(a = 2), layer_id = "test_translate"),
+      "no translation"
+    ),
+    .zs_public_url = function(...) stop("no translation")
+  )
+  invisible(gc())
   handle <- curl::new_handle(noproxy = "*", timeout = 5)
   expect_equal(curl::curl_fetch_memory(url, handle = handle)$status_code, 200L)
+})
+
+test_that("a forked copy of R leaves the server of its parent alone", {
+  skip_if_not_installed("httpuv")
+  skip_if_not_installed("arrow")
+  skip_on_os("windows")
+  on.exit(zs_stop_server())
+  urls <- c(
+    zs_serve_arrow(data.frame(a = 1), layer_id = "test_fork_memory"),
+    zs_serve_parquet(data.frame(a = 1), engine = "arrow", layer_id = "test_fork_file")
+  )
+  job <- parallel::mcparallel({
+    zs_clear_registry()
+    stopped <- zs_stop_server()
+    zeroserve:::.zs_reset_state()
+    invisible(gc())
+    list(
+      stopped = stopped,
+      running = zs_server_status(),
+      known = length(.zeroserve_env$temp_files)
+    )
+  })
+  expect_identical(
+    parallel::mccollect(job)[[1]],
+    list(stopped = FALSE, running = FALSE, known = 0L)
+  )
+  expect_true(zs_server_status(ping = TRUE))
+  for (url in urls) {
+    handle <- curl::new_handle(noproxy = "*", timeout = 5)
+    expect_equal(curl::curl_fetch_memory(url, handle = handle)$status_code, 200L)
+  }
 })
 
 test_that("the secret is not among the arguments of the background process", {

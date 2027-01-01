@@ -618,8 +618,9 @@ start_server <- function() {
   if (zs_server_status()) {
     return(TRUE)
   }
-  # After a crash: what the dead server served cannot be reached any more
-  .zs_reset_state()
+  # After a crash: what the dead server served cannot be reached any more.
+  # Files stay until an explicit stop or clear, as one may be served again now.
+  .zeroserve_env$mori_buffers <- list()
 
   # Port logic
   port <- getOption("zeroserve.port")
@@ -753,9 +754,37 @@ start_server <- function() {
   return(TRUE)
 }
 
+#' Leave the server of a parent process alone
+#'
+#' A forked copy of R, as made by `parallel::mclapply()`, inherits the records
+#' of its parent's server, but must not stop it or delete what it serves. The
+#' copy therefore starts with empty records. It keeps the inherited objects, so
+#' that garbage collection in the copy cannot release them either.
+#' @noRd
+.zs_own_state <- function() {
+  pid <- Sys.getpid()
+  owner <- .zeroserve_env$owner_pid
+  if (!is.null(owner) && owner != pid) {
+    .zeroserve_env$inherited <- list(
+      .zeroserve_env$inherited,
+      .zeroserve_env$server,
+      .zeroserve_env$mori_buffers
+    )
+    .zeroserve_env$server <- NULL
+    .zeroserve_env$mori_buffers <- list()
+    .zeroserve_env$temp_files <- character(0)
+    .zeroserve_env$port <- NULL
+    .zeroserve_env$ipc_token <- NULL
+    .zeroserve_env$log_file <- NULL
+  }
+  .zeroserve_env$owner_pid <- pid
+  invisible(NULL)
+}
+
 #' Forget the background server and everything it served
 #' @noRd
 .zs_reset_state <- function() {
+  .zs_own_state()
   .zeroserve_env$mori_buffers <- list()
   if (length(.zeroserve_env$temp_files) > 0) {
     unlink(.zeroserve_env$temp_files, recursive = TRUE)
@@ -827,6 +856,7 @@ start_server <- function() {
 #' @examples
 #' zs_server_status()
 zs_server_status <- function(ping = FALSE) {
+  .zs_own_state()
   if (is.null(.zeroserve_env$server)) {
     return(FALSE)
   }
@@ -904,6 +934,8 @@ zs_stop_server <- function() {
 #' zs_clear_registry()
 #' }
 zs_clear_registry <- function() {
+  .zs_own_state()
+
   # Free shared memory buffers in the main process
   .zeroserve_env$mori_buffers <- list()
 
@@ -980,7 +1012,11 @@ register_resource <- function(path, resource) {
 
   resource$token <- .zs_random_token()
 
+  # Before registering, because that revokes the earlier URL of the layer: if
+  # no URL can be made, the earlier one has to stay valid.
+  url <- .zs_public_url(.zeroserve_env$port, resource$token, path)
+
   .send_ipc("/register", list(path = path, resource = resource))
 
-  .zs_public_url(.zeroserve_env$port, resource$token, path)
+  url
 }
