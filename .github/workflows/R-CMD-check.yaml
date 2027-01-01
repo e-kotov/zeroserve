@@ -45,7 +45,8 @@ jobs:
 
       - uses: r-lib/actions/setup-r-dependencies@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
         with:
-          extra-packages: any::rcmdcheck
+          # Quarto on Windows only finds the package if it is installed beforehand
+          extra-packages: any::rcmdcheck, local::.
           needs: check
 
       - uses: r-lib/actions/check-r-package@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
