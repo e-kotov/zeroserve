@@ -93,7 +93,7 @@
 <span></span>
 <span><span class="co"># Serve it!</span></span>
 <span><span class="va">url</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/zs_serve_arrow.html">zs_serve_arrow</a></span><span class="op">(</span><span class="va">nc</span><span class="op">)</span></span>
-<span><span class="co"># [1] "http://127.0.0.1:8080/stream.arrow"</span></span></code></pre></div>
+<span><span class="co"># [1] "http://127.0.0.1:8080/6b1f0a3c9d24e7815f0b2a6c47d3e908/stream.arrow"</span></span></code></pre></div>
 <p>DuckSpatial queries can use their native GeoArrow stream. This prepares the data for fast browser rendering and avoids a data attachment file:</p>
 <div class="sourceCode" id="cb3"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="va">countries</span> <span class="op">&lt;-</span> <span class="fu">duckspatial</span><span class="fu">::</span><span class="fu"><a href="https://cidree.github.io/duckspatial/reference/ddbs_open_dataset.html" class="external-link">ddbs_open_dataset</a></span><span class="op">(</span></span>
@@ -126,8 +126,30 @@
 <span></span>
 <span><span class="co"># DuckDB writes GeoParquet directly; zeroserve hosts the file with HTTP ranges.</span></span>
 <span><span class="va">url</span> <span class="op">&lt;-</span> <span class="fu"><a href="reference/zs_serve_parquet.html">zs_serve_parquet</a></span><span class="op">(</span><span class="va">selected</span>, layer_id <span class="op">=</span> <span class="st">"countries"</span><span class="op">)</span></span>
-<span><span class="co"># [1] "http://127.0.0.1:8080/countries.parquet"</span></span></code></pre></div>
+<span><span class="co"># [1] "http://127.0.0.1:8080/6b1f0a3c9d24e7815f0b2a6c47d3e908/countries.parquet"</span></span></code></pre></div>
 <p>The browser must decode the WKB geometry before rendering. Use <code><a href="reference/zs_serve_arrow.html">zs_serve_arrow()</a></code> instead when time to first map render matters more than server-side preparation time. <code><a href="reference/zs_serve_parquet.html">zs_serve_parquet()</a></code> also accepts a DuckDB connection plus a table name or SQL query.</p>
+</div>
+<div class="section level3">
+<h3 id="remote-r-sessions">Remote R sessions<a class="anchor" aria-label="anchor" href="#remote-r-sessions"></a>
+</h3>
+<p>The returned URL points at <code>127.0.0.1</code> by default, which only works when the browser runs on the same machine as R. The server itself also only listens on <code>127.0.0.1</code>, so a browser elsewhere needs a tunnel or a proxy on the R machine.</p>
+<p><strong>SSH.</strong> Fix the port and forward it. The URL then works as it is:</p>
+<div class="sourceCode" id="cb5"><pre class="downlit sourceCode r">
+<code class="sourceCode R"><span><span class="fu"><a href="https://rdrr.io/r/base/options.html" class="external-link">options</a></span><span class="op">(</span>zeroserve.port <span class="op">=</span> <span class="fl">8123</span><span class="op">)</span></span></code></pre></div>
+<div class="sourceCode" id="cb6"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" tabindex="-1"></a><span class="fu">ssh</span> <span class="at">-L</span> 8123:127.0.0.1:8123 user@r-machine</span></code></pre></div>
+<p><strong>Reverse proxy.</strong> Fix the port, tell zeroserve the public address, and let the proxy remove the path prefix. For nginx on the R machine:</p>
+<div class="sourceCode" id="cb7"><pre class="downlit sourceCode r">
+<code class="sourceCode R"><span><span class="fu"><a href="https://rdrr.io/r/base/options.html" class="external-link">options</a></span><span class="op">(</span></span>
+<span>  zeroserve.port <span class="op">=</span> <span class="fl">8123</span>,</span>
+<span>  zeroserve.base_url <span class="op">=</span> <span class="st">"https://analysis.example.org/zeroserve"</span></span>
+<span><span class="op">)</span></span></code></pre></div>
+<pre class="nginx"><code>location /zeroserve/ {
+  proxy_pass http://127.0.0.1:8123/;  # the final slash removes the prefix
+  access_log off;                     # URLs contain the secret token
+}</code></pre>
+<p><strong>Containers.</strong> Publishing the port is not enough, because the server listens only inside the container. Run the proxy in the same container or share the host’s network.</p>
+<p><strong>RStudio Server and Posit Workbench.</strong> The URL is translated through their built-in proxy. You get a warning if that fails.</p>
+<p>Served URLs also carry an unguessable token as their first path segment, so that other pages in the same browser cannot read the data. The token is per resource, so a leaked URL exposes at most that one resource, and it is revoked by <code><a href="reference/zs_clear_registry.html">zs_clear_registry()</a></code>, by <code><a href="reference/zs_stop_server.html">zs_stop_server()</a></code>, or by serving the same <code>layer_id</code> again. Treat it as a secret: it is a credential in a URL. Revoking stops further requests, but cannot recall data that was already downloaded. Always pass the URL returned by <code>zs_serve_*()</code> around instead of rebuilding it by hand. See <code><a href="reference/zeroserve-options.html">?"zeroserve-options"</a></code>.</p>
 </div>
 </div>
 <div class="section level2">
@@ -152,12 +174,12 @@
 </h2>
 <p>Kotov E (2026). <em>zeroserve: High-Performance Inter-Process Communication and Data Serving</em>. R package version 0.1.0.</p>
 <p>BibTeX:</p>
-<div class="sourceCode" id="cb5"><pre class="sourceCode R"><code class="sourceCode r"><span id="cb5-1"><a href="#cb5-1" tabindex="-1"></a><span class="sc">@</span>Manual{zeroserve,</span>
-<span id="cb5-2"><a href="#cb5-2" tabindex="-1"></a>  title <span class="ot">=</span> {zeroserve<span class="sc">:</span> High<span class="sc">-</span>Performance Inter<span class="sc">-</span>Process Communication and Data Serving},</span>
-<span id="cb5-3"><a href="#cb5-3" tabindex="-1"></a>  author <span class="ot">=</span> {Egor Kotov},</span>
-<span id="cb5-4"><a href="#cb5-4" tabindex="-1"></a>  year <span class="ot">=</span> {<span class="dv">2026</span>},</span>
-<span id="cb5-5"><a href="#cb5-5" tabindex="-1"></a>  note <span class="ot">=</span> {R package version <span class="dv">0</span>.<span class="fl">1.0</span>},</span>
-<span id="cb5-6"><a href="#cb5-6" tabindex="-1"></a>}</span></code></pre></div>
+<div class="sourceCode" id="cb9"><pre class="sourceCode R"><code class="sourceCode r"><span id="cb9-1"><a href="#cb9-1" tabindex="-1"></a><span class="sc">@</span>Manual{zeroserve,</span>
+<span id="cb9-2"><a href="#cb9-2" tabindex="-1"></a>  title <span class="ot">=</span> {zeroserve<span class="sc">:</span> High<span class="sc">-</span>Performance Inter<span class="sc">-</span>Process Communication and Data Serving},</span>
+<span id="cb9-3"><a href="#cb9-3" tabindex="-1"></a>  author <span class="ot">=</span> {Egor Kotov},</span>
+<span id="cb9-4"><a href="#cb9-4" tabindex="-1"></a>  year <span class="ot">=</span> {<span class="dv">2026</span>},</span>
+<span id="cb9-5"><a href="#cb9-5" tabindex="-1"></a>  note <span class="ot">=</span> {R package version <span class="dv">0</span>.<span class="fl">1.0</span>},</span>
+<span id="cb9-6"><a href="#cb9-6" tabindex="-1"></a>}</span></code></pre></div>
 </div>
 <div class="section level2">
 <h2 id="license">License<a class="anchor" aria-label="anchor" href="#license"></a>

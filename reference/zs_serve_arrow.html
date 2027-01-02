@@ -72,7 +72,8 @@ DuckDB connection.</p></dd>
 
 
 <dt id="arg-layer-id">layer_id<a class="anchor" aria-label="anchor" href="#arg-layer-id"></a></dt>
-<dd><p>A unique identifier for this data stream.</p></dd>
+<dd><p>A unique identifier for this data stream. Serving the same
+<code>layer_id</code> again revokes its earlier URL.</p></dd>
 
 
 <dt id="arg-crs">crs<a class="anchor" aria-label="anchor" href="#arg-crs"></a></dt>
@@ -87,7 +88,9 @@ data progressively. Defaults to 1,000,000 rows.</p></dd>
 </dl></div>
     <div class="section level2">
     <h2 id="value">Value<a class="anchor" aria-label="anchor" href="#value"></a></h2>
-    <p>A URL string pointing to the localhost background server.</p>
+    <p>The URL to give to the browser, as one string. It contains a secret
+token, so treat it like a password. See <code><a href="zeroserve-options.html">?"zeroserve-options"</a></code> for R sessions
+on another computer.</p>
     </div>
 
     <div class="section level2">

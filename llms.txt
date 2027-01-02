@@ -36,7 +36,7 @@ nc <- sf::st_read(system.file("shape/nc.shp", package = "sf"), quiet = TRUE)
 
 # Serve it!
 url <- zs_serve_arrow(nc)
-# [1] "http://127.0.0.1:8080/stream.arrow"
+# [1] "http://127.0.0.1:8080/6b1f0a3c9d24e7815f0b2a6c47d3e908/stream.arrow"
 ```
 
 DuckSpatial queries can use their native GeoArrow stream. This prepares
@@ -85,7 +85,7 @@ selected <- countries |>
 
 # DuckDB writes GeoParquet directly; zeroserve hosts the file with HTTP ranges.
 url <- zs_serve_parquet(selected, layer_id = "countries")
-# [1] "http://127.0.0.1:8080/countries.parquet"
+# [1] "http://127.0.0.1:8080/6b1f0a3c9d24e7815f0b2a6c47d3e908/countries.parquet"
 ```
 
 The browser must decode the WKB geometry before rendering. Use
@@ -94,6 +94,62 @@ instead when time to first map render matters more than server-side
 preparation time.
 [`zs_serve_parquet()`](https://e-kotov.github.io/zeroserve/reference/zs_serve_parquet.md)
 also accepts a DuckDB connection plus a table name or SQL query.
+
+### Remote R sessions
+
+The returned URL points at `127.0.0.1` by default, which only works when
+the browser runs on the same machine as R. The server itself also only
+listens on `127.0.0.1`, so a browser elsewhere needs a tunnel or a proxy
+on the R machine.
+
+**SSH.** Fix the port and forward it. The URL then works as it is:
+
+``` r
+
+options(zeroserve.port = 8123)
+```
+
+``` bash
+ssh -L 8123:127.0.0.1:8123 user@r-machine
+```
+
+**Reverse proxy.** Fix the port, tell zeroserve the public address, and
+let the proxy remove the path prefix. For nginx on the R machine:
+
+``` r
+
+options(
+  zeroserve.port = 8123,
+  zeroserve.base_url = "https://analysis.example.org/zeroserve"
+)
+```
+
+``` nginx
+location /zeroserve/ {
+  proxy_pass http://127.0.0.1:8123/;  # the final slash removes the prefix
+  access_log off;                     # URLs contain the secret token
+}
+```
+
+**Containers.** Publishing the port is not enough, because the server
+listens only inside the container. Run the proxy in the same container
+or share the host’s network.
+
+**RStudio Server and Posit Workbench.** The URL is translated through
+their built-in proxy. You get a warning if that fails.
+
+Served URLs also carry an unguessable token as their first path segment,
+so that other pages in the same browser cannot read the data. The token
+is per resource, so a leaked URL exposes at most that one resource, and
+it is revoked by
+[`zs_clear_registry()`](https://e-kotov.github.io/zeroserve/reference/zs_clear_registry.md),
+by
+[`zs_stop_server()`](https://e-kotov.github.io/zeroserve/reference/zs_stop_server.md),
+or by serving the same `layer_id` again. Treat it as a secret: it is a
+credential in a URL. Revoking stops further requests, but cannot recall
+data that was already downloaded. Always pass the URL returned by
+`zs_serve_*()` around instead of rebuilding it by hand. See
+[`?"zeroserve-options"`](https://e-kotov.github.io/zeroserve/reference/zeroserve-options.md).
 
 ## How it works
 
@@ -154,6 +210,11 @@ MIT + file LICENSE
   : Check if the zeroserve background server is running
 - [`zs_server_logs()`](https://e-kotov.github.io/zeroserve/reference/zs_server_logs.md)
   : Get the background server logs
+
+## Options
+
+- [`zeroserve-options`](https://e-kotov.github.io/zeroserve/reference/zeroserve-options.md)
+  : Options used by zeroserve
 
 # Articles
 

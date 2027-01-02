@@ -30,7 +30,8 @@ zs_serve_parquet(
 
 - layer_id:
 
-  A unique identifier for this data stream.
+  A unique identifier for this data stream. Serving the same `layer_id`
+  again revokes its earlier URL.
 
 - crs:
 
@@ -38,7 +39,10 @@ zs_serve_parquet(
 
 ## Value
 
-A URL string pointing to the localhost background server.
+The URL to give to the browser, as one string. It contains a secret
+token, so treat it like a password. See
+[`?"zeroserve-options"`](https://e-kotov.github.io/zeroserve/reference/zeroserve-options.md)
+for R sessions on another computer.
 
 ## Examples
 

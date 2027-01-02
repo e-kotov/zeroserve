@@ -19,3 +19,8 @@
   : Check if the zeroserve background server is running
 - [`zs_server_logs()`](https://e-kotov.github.io/zeroserve/reference/zs_server_logs.md)
   : Get the background server logs
+
+## Options
+
+- [`zeroserve-options`](https://e-kotov.github.io/zeroserve/reference/zeroserve-options.md)
+  : Options used by zeroserve

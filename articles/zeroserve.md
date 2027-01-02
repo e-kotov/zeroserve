@@ -38,7 +38,7 @@ url <- zs_serve_arrow(nc)
 print(url)
 ```
 
-    [1] "http://127.0.0.1:8224/stream.arrow"
+    [1] "http://127.0.0.1:8329/9885d54acedfe5e900bdfa10c7f28aba/stream.arrow"
 
 ``` r
 
@@ -112,7 +112,7 @@ con <- dbConnect(duckdb::duckdb())
 ```
 
     duckdb keeps downloaded extensions and secrets in a temporary directory:
-    ℹ /tmp/RtmpgjH2bx/duckdb
+    ℹ /tmp/RtmpVHzTTa/duckdb
     This is removed when the R session ends.
     • Extensions are re-downloaded each session.
     • Secrets are lost.
@@ -130,7 +130,7 @@ url <- zs_serve_parquet(con, "SELECT * FROM mtcars", layer_id = "cars")
 print(url)
 ```
 
-    [1] "http://127.0.0.1:8455/cars.parquet"
+    [1] "http://127.0.0.1:8801/95e196ecf367e0b7360bf3aa56891445/cars.parquet"
 
 ``` r
 
@@ -245,9 +245,9 @@ background server log:
 zs_server_logs(n = 10)
 ```
 
-    [1] "[2027-01-01 15:57:45.949347] Background Process Started"
-    [2] "[2027-01-01 15:57:45.949697] Starting HTTP server on port 8475..."
-    [3] "[2027-01-01 15:57:46.271726] Control Request: POST /register"     
+    [1] "[2027-01-02 07:43:50.571026] Background Process Started"
+    [2] "[2027-01-02 07:43:50.758341] Starting HTTP server on port 8277..."
+    [3] "[2027-01-02 07:43:50.833701] Control Request: POST /register"     
 
 ## Web Compatibility (CORS)
 
@@ -257,6 +257,19 @@ including `OPTIONS` preflight requests. This means you can point tools
 like [Deck.gl](https://deck.gl/) or
 [geoarrow-js](https://github.com/geoarrow/geoarrow-js) directly at the
 `zeroserve` URL without needing an intermediate proxy.
+
+CORS is scoped to the URL you were actually given. Every served URL
+carries a per-resource capability token as its first path segment, and
+both the `GET` and the `OPTIONS` preflight succeed only for a URL that
+resolves to a registered resource: the preflight of a token-less or
+unknown URL is refused with the same opaque 404 as the request itself,
+carrying no `Access-Control-*` headers at all. So pass the URL returned
+by `zs_serve_*()` to the browser verbatim rather than rebuilding it by
+hand. Served responses also carry `Referrer-Policy: no-referrer`, though
+only as defence in depth: that header governs requests originating from
+a served response, not from the page embedding it, so whether the token
+leaks in a `Referer` header is still the embedding page’s decision. The
+token is a secret in a URL – do not publish it.
 
 ## Next Steps
 
