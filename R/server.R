@@ -622,18 +622,9 @@ start_server <- function() {
   # Files stay until an explicit stop or clear, as one may be served again now.
   .zeroserve_env$mori_buffers <- list()
 
-  # Port logic
+  # NULL: the background process picks a free port. Not done here, because
+  # httpuv hangs in a forked copy of R, as made by parallel::mclapply().
   port <- getOption("zeroserve.port")
-  if (is.null(port)) {
-    port <- tryCatch(
-      httpuv::randomPort(min = 8000L, max = 9000L, n = 20),
-      error = function(e) {
-        # Fallback if randomPort fails (common in some sandboxed environments)
-        base_port <- 8000L + (as.integer(Sys.time()) %% 1000L)
-        base_port
-      }
-    )
-  }
 
   # The control-plane token never reaches a browser. Data-plane capability
   # tokens are minted per resource in register_resource().
@@ -652,13 +643,24 @@ start_server <- function() {
   # Appears once our own process holds the port. Only then is the secret sent
   # there, so it never reaches another program listening on that port.
   ready_file <- tempfile("zeroserve_ready_")
-  on.exit(unlink(c(token_file, ready_file)), add = TRUE)
+  on.exit(
+    unlink(c(token_file, ready_file, paste0(ready_file, "_new"))),
+    add = TRUE
+  )
 
   make_app <- .zs_make_app
   environment(make_app) <- globalenv()
 
   server <- callr::r_bg(
-    func = function(port, token_file, ready_file, log_file, max_chunk, make_app) {
+    func = function(
+      port,
+      token_file,
+      ready_file,
+      log_file,
+      max_chunk,
+      make_app,
+      parent_pid
+    ) {
       tryCatch(
         {
           ipc_token <- readLines(token_file, warn = FALSE)
@@ -670,6 +672,13 @@ start_server <- function() {
           )
 
           app <- make_app(ipc_token, log_file, max_chunk)
+          if (is.null(port)) {
+            port <- tryCatch(
+              httpuv::randomPort(min = 8000L, max = 9000L, n = 20),
+              # Fails in some sandboxed environments
+              error = function(e) 8000L + (as.integer(Sys.time()) %% 1000L)
+            )
+          }
 
           write(
             sprintf(
@@ -681,9 +690,16 @@ start_server <- function() {
             append = TRUE
           )
           httpuv::startServer("127.0.0.1", port, app = app)
-          file.create(ready_file)
+          # Renamed when complete, so that it is never read half-written
+          writeLines(as.character(port), paste0(ready_file, "_new"))
+          file.rename(paste0(ready_file, "_new"), ready_file)
 
-          while (TRUE) {
+          # Do not go on serving data when R was killed or has crashed. On
+          # Windows signal 0 would end the process instead of looking for it.
+          parent_runs <- function() {
+            .Platform$OS.type == "windows" || tools::pskill(parent_pid, 0L)
+          }
+          while (parent_runs()) {
             httpuv::service(1000)
           }
         },
@@ -702,7 +718,8 @@ start_server <- function() {
       ready_file = ready_file,
       log_file = log_file,
       max_chunk = max_chunk,
-      make_app = make_app
+      make_app = make_app,
+      parent_pid = Sys.getpid()
     ),
     stderr = log_file,
     stdout = log_file
@@ -725,6 +742,7 @@ start_server <- function() {
     }
 
     if (file.exists(ready_file)) {
+      .zeroserve_env$port <- as.integer(readLines(ready_file))
       res <- tryCatch(.send_ipc("/ping"), error = identity)
       if (inherits(res, "error")) {
         last_error <- conditionMessage(res)
@@ -737,9 +755,10 @@ start_server <- function() {
   }
 
   if (!success) {
-    # Do not leave a half-started process behind
+    # Do not leave a half-started process behind. Files stay, so that serving
+    # can be tried again, for example on another port.
     server$kill()
-    .zs_reset_state()
+    .zs_forget_server()
     msg <- if (file.exists(log_file)) {
       tail(readLines(log_file, warn = FALSE), 20)
     } else {
@@ -790,6 +809,12 @@ start_server <- function() {
     unlink(.zeroserve_env$temp_files, recursive = TRUE)
   }
   .zeroserve_env$temp_files <- character(0)
+  .zs_forget_server()
+}
+
+#' Forget the background process only
+#' @noRd
+.zs_forget_server <- function() {
   .zeroserve_env$server <- NULL
   .zeroserve_env$port <- NULL
   .zeroserve_env$ipc_token <- NULL

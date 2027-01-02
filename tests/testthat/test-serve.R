@@ -1335,3 +1335,77 @@ test_that("the secret is not among the arguments of the background process", {
 # processes are alive when covr attempts to finalize the trace.
 zs_stop_server()
 zs_clear_registry()
+
+get_status <- function(url) {
+  handle <- curl::new_handle(noproxy = "*", timeout = 5)
+  tryCatch(
+    curl::curl_fetch_memory(url, handle = handle)$status_code,
+    error = function(e) "unreachable"
+  )
+}
+
+test_that("a forked copy of R can have its own server", {
+  skip_on_os("windows")
+  on.exit(zs_stop_server())
+  path <- tempfile(fileext = ".txt")
+  writeLines("x", path)
+  parent_url <- zs_serve_file(path, layer_id = "test_fork_parent")
+  job <- parallel::mcparallel({
+    url <- zs_serve_file(path, layer_id = "test_fork_child")
+    status <- get_status(url)
+    zs_stop_server()
+    list(url = url, status = status)
+  })
+  result <- parallel::mccollect(job, wait = FALSE, timeout = 20)[[1]]
+  if (is.null(result)) tools::pskill(job$pid, 9)
+  expect_equal(result$status, 200L)
+  expect_false(identical(dirname(dirname(result$url)), dirname(dirname(parent_url))))
+  expect_equal(get_status(parent_url), 200L)
+})
+
+test_that("the server stops when its R process is killed", {
+  skip_on_os("windows")
+  url_file <- tempfile()
+  session <- callr::r_bg(
+    function(url_file) {
+      path <- tempfile(fileext = ".txt")
+      writeLines("x", path)
+      url <- zeroserve::zs_serve_file(path)
+      writeLines(url, paste0(url_file, "_new"))
+      file.rename(paste0(url_file, "_new"), url_file)
+      Sys.sleep(60)
+    },
+    args = list(url_file = url_file)
+  )
+  on.exit(session$kill())
+  deadline <- Sys.time() + 20
+  while (!file.exists(url_file) && Sys.time() < deadline) Sys.sleep(0.1)
+  url <- readLines(url_file)
+  expect_equal(get_status(url), 200L)
+  session$signal(9)
+  session$wait(5000)
+  deadline <- Sys.time() + 10
+  while (get_status(url) != "unreachable" && Sys.time() < deadline) Sys.sleep(0.2)
+  expect_equal(get_status(url), "unreachable")
+})
+
+test_that("a failed restart keeps the files, so serving can be tried again", {
+  skip_if_not_installed("arrow")
+  on.exit(zs_stop_server())
+  zs_serve_parquet(data.frame(a = 1), engine = "arrow", layer_id = "test_retry")
+  file <- .zeroserve_env$temp_files
+  .zeroserve_env$server$kill()
+  .zeroserve_env$server$wait(5000)
+
+  other <- httpuv::startServer("127.0.0.1", port <- httpuv::randomPort(), list(
+    call = function(req) list(status = 404L, headers = list(), body = "")
+  ))
+  old <- options(zeroserve.port = port)
+  expect_error(zs_serve_file(file, layer_id = "test_retry"), "Failed to start")
+  options(old)
+  other$stop()
+  expect_true(file.exists(file))
+  expect_equal(get_status(zs_serve_file(file, layer_id = "test_retry")), 200L)
+  zs_stop_server()
+  expect_false(file.exists(file))
+})

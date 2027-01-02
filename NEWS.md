@@ -91,7 +91,9 @@
 * `zs_stop_server()` frees shared memory and temporary files, also when the
   background process has already died. A new server after a crash frees the
   shared memory of the old one. Forked copies of R, as made by
-  `parallel::mclapply()`, no longer touch the server of their parent. A failed
+  `parallel::mclapply()`, no longer touch the server of their parent, and
+  starting a server in such a copy no longer hangs. The server stops by itself
+  when R was killed or has crashed (not on Windows). A failed
   start no longer leaves a process
   behind, and the internal secret is sent only after the server holds its port.
 
