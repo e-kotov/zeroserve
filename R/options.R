@@ -60,5 +60,7 @@
 #' )
 #' }
 #'
+#' @return No return value. This page describes options that are set with
+#'   [options()].
 #' @name zeroserve-options
 NULL

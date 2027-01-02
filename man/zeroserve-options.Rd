@@ -3,6 +3,10 @@
 \name{zeroserve-options}
 \alias{zeroserve-options}
 \title{Options used by zeroserve}
+\value{
+No return value. This page describes options that are set with
+\code{\link[=options]{options()}}.
+}
 \description{
 \code{zeroserve} reads the following global options, which can be set with
 \code{\link[=options]{options()}} or in an \code{.Rprofile}.
