@@ -48,3 +48,6 @@ reference:
       - zs_clear_registry
       - zs_server_status
       - zs_server_logs
+  - title: "Options"
+    contents:
+      - zeroserve-options

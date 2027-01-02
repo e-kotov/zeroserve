@@ -19,13 +19,13 @@ Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.3.3
 Imports:
     nanoarrow,
+    openssl,
     mori (>= 0.2.0),
     httpuv,
     rlang,
     callr,
     curl,
     jsonlite,
-    stats,
     utils
 Suggests:
     arrow,
@@ -37,8 +37,10 @@ Suggests:
     dplyr,
     DBI,
     knitr,
+    parallel,
     rmarkdown,
     quarto,
-    testthat (>= 3.0.0)
+    rstudioapi,
+    testthat (>= 3.1.7)
 VignetteBuilder: quarto
 Config/testthat/edition: 3
