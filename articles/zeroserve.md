@@ -38,7 +38,7 @@ url <- zs_serve_arrow(nc)
 print(url)
 ```
 
-    [1] "http://127.0.0.1:8329/9885d54acedfe5e900bdfa10c7f28aba/stream.arrow"
+    [1] "http://127.0.0.1:8071/a63c914746bab3594f4c548de440dfa8/stream.arrow"
 
 ``` r
 
@@ -112,7 +112,7 @@ con <- dbConnect(duckdb::duckdb())
 ```
 
     duckdb keeps downloaded extensions and secrets in a temporary directory:
-    ℹ /tmp/RtmpVHzTTa/duckdb
+    ℹ /tmp/RtmpqKtNkr/duckdb
     This is removed when the R session ends.
     • Extensions are re-downloaded each session.
     • Secrets are lost.
@@ -130,7 +130,7 @@ url <- zs_serve_parquet(con, "SELECT * FROM mtcars", layer_id = "cars")
 print(url)
 ```
 
-    [1] "http://127.0.0.1:8801/95e196ecf367e0b7360bf3aa56891445/cars.parquet"
+    [1] "http://127.0.0.1:8163/0577d6b1f9ab7ff473e9a898d8b769c6/cars.parquet"
 
 ``` r
 
@@ -245,9 +245,9 @@ background server log:
 zs_server_logs(n = 10)
 ```
 
-    [1] "[2027-01-02 07:43:50.571026] Background Process Started"
-    [2] "[2027-01-02 07:43:50.758341] Starting HTTP server on port 8277..."
-    [3] "[2027-01-02 07:43:50.833701] Control Request: POST /register"     
+    [1] "[2027-01-02 09:04:57.53966] Background Process Started"
+    [2] "[2027-01-02 09:04:57.761242] Starting HTTP server on port 8492..."
+    [3] "[2027-01-02 09:04:57.795054] Control Request: POST /register"     
 
 ## Web Compatibility (CORS)
 

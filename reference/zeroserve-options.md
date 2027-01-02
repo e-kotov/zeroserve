@@ -3,6 +3,11 @@
 `zeroserve` reads the following global options, which can be set with
 [`options()`](https://rdrr.io/r/base/options.html) or in an `.Rprofile`.
 
+## Value
+
+No return value. This page describes options that are set with
+[`options()`](https://rdrr.io/r/base/options.html).
+
 ## Options
 
 - `zeroserve.port`:
